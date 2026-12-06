@@ -18,10 +18,19 @@ struct FlowHero: View {
     private struct Part: Identifiable {
         var id: String { name }
         let name: String
+        let shortName: String
         let amount: Double
         let color: Color
         var onTap: (() -> Void)? = nil
     }
+
+    /// Cool slate-blue (asagi) for investment payouts so Earned Pay (pine green) and Investments
+    /// read as clearly distinct inflow segments on the same bar.
+    private static let investmentInColor = Color(red: 0.24, green: 0.48, blue: 0.62)
+    /// Deep dusty madder for Needs so it stays legible with white labels in both light and dark mode
+    /// while remaining visibly quieter than discretionary Choices.
+    private static let needsColor = Color(red: 0.54, green: 0.33, blue: 0.35)
+    private static let unsortedColor = Color(red: 0.48, green: 0.50, blue: 0.52)
 
     static func verdict(for data: CashFlowData) -> Verdict {
         verdict(for: data, basis: .withInvestments, includeTaxes: true)
@@ -61,26 +70,65 @@ struct FlowHero: View {
         let income = isPayOnly ? data.income : data.totalIncome
         let verdict = Self.verdict(for: data, basis: basis, includeTaxes: includeTaxes)
 
-        let parts: [Part] = isPayOnly
+        let inParts: [Part] = isPayOnly
             ? [
-                Part(name: "Needs", amount: data.neededSpending, color: Theme.spent.opacity(0.48)),
-                Part(name: "Choices", amount: data.optionalNonStorySpending, color: Theme.spent,
-                     onTap: { store.stepInto(.spending) }),
-                Part(name: "Trips & Events", amount: data.storySpending, color: Theme.caution,
-                     onTap: { store.go(to: .stories) }),
-                Part(name: "Income taxes", amount: includeTaxes ? data.taxes : 0, color: Category.taxes.color),
+                Part(name: "Earned pay", shortName: "Pay", amount: data.income, color: Category.income.color),
             ].filter { $0.amount > 0.5 }
             : [
-                Part(name: "Income taxes", amount: data.taxes, color: Category.taxes.color),
-                Part(name: "Lived on", amount: data.spending, color: Theme.spent,
-                     onTap: { store.stepInto(.spending) }),
-                Part(name: "Loan interest", amount: data.loanInterest, color: Category.investmentLoan.color.opacity(0.7)),
+                Part(name: "Earned pay", shortName: "Pay", amount: data.income, color: Category.income.color),
+                Part(name: "Unnamed deposits", shortName: "Deposits", amount: data.unsortedIn, color: Self.unsortedColor),
+                Part(name: "Investments", shortName: "Investments", amount: data.fromInvestments, color: Self.investmentInColor),
             ].filter { $0.amount > 0.5 }
 
-        let used = parts.reduce(0) { $0 + $1.amount }
+        // Keep living expenses first on the left of Bar 2 so they line up directly beneath Earned Pay on Bar 1.
+        let splitLiving = data.spending > 0.5
+            && (data.optionalNonStorySpending + data.storySpending <= data.spending + 0.5)
+            && (data.optionalNonStorySpending > 0.5 || data.storySpending > 0.5)
+        let livingParts: [Part] = splitLiving
+            ? [
+                Part(name: "Needs", shortName: "Needs", amount: data.neededSpending, color: Self.needsColor),
+                Part(name: "Choices", shortName: "Choices", amount: data.optionalNonStorySpending, color: Theme.spent,
+                     onTap: { store.stepInto(.spending) }),
+                Part(name: "Trips & Events", shortName: "Trips", amount: data.storySpending, color: Theme.caution,
+                     onTap: { store.go(to: .stories) }),
+            ]
+            : [
+                Part(name: "Lived on", shortName: "Lived on", amount: data.spending, color: Theme.spent,
+                     onTap: { store.stepInto(.spending) }),
+            ]
+
+        let extraOutParts: [Part] = isPayOnly
+            ? [
+                Part(name: "Income taxes", shortName: "Taxes", amount: includeTaxes ? data.taxes : 0, color: Category.taxes.color),
+            ]
+            : [
+                Part(name: "Income taxes", shortName: "Taxes", amount: data.taxes, color: Category.taxes.color),
+                Part(name: "Loan interest", shortName: "Interest", amount: data.loanInterest, color: Category.investmentLoan.color),
+            ]
+        let outParts = (livingParts + extraOutParts).filter { $0.amount > 0.5 }
+
+        let used = isPayOnly ? (data.spending + (includeTaxes ? data.taxes : 0)) : data.consumed
         let gap = income - used
         let left = max(0, gap)
-        let scale = max(income, used, 1)
+        let over = max(0, -gap)
+
+        // Vertical drop-down guide(s) anchored directly to the top bar.
+        let primaryGuide: BarGuide? = {
+            if isPayOnly {
+                guard income > 0.5, used > income + 0.5 else { return nil }
+                return BarGuide(amount: income, label: "Pay \(Self.compact(income))", onPaySeam: false, emphasized: true)
+            }
+            if data.income > 0.5, data.fromInvestments > 0.5 {
+                return BarGuide(amount: data.income, label: "Pay \(Self.compact(data.income))", onPaySeam: true, emphasized: true)
+            }
+            if income > 0.5, used > income + 0.5 {
+                return BarGuide(amount: income, label: "Came in \(Self.compact(income))", onPaySeam: false, emphasized: true)
+            }
+            return nil
+        }()
+        let overflowGuide: BarGuide? = (!isPayOnly && data.income > 0.5 && data.fromInvestments > 0.5 && used > income + 0.5)
+            ? BarGuide(amount: income, label: "Came in \(Self.compact(income))", onPaySeam: false, emphasized: false)
+            : nil
 
         Card(padding: 22) {
             VStack(alignment: .leading, spacing: 16) {
@@ -158,38 +206,28 @@ struct FlowHero: View {
                 .onTapGesture { action?() }
 
                 if used > 0.5 || income > 0.5 {
-                    GeometryReader { geo in
-                        let width = geo.size.width
-                        ZStack(alignment: .leading) {
-                            HStack(spacing: 2) {
-                                ForEach(parts) { part in
-                                    Rectangle().fill(part.color.gradient)
-                                        .frame(width: max(3, (width - CGFloat(parts.count) * 2) * part.amount / scale))
-                                }
-                                // What wasn't consumed: kept or put to work. Gold, because it is still yours.
-                                if left > 0.5 { Rectangle().fill(Theme.goldDeep.gradient) }
-                                Spacer(minLength: 0)
-                            }
-                            .clipShape(Capsule())
-                            // Lived past what came in: mark where income ended.
-                            if income > 0.5, used > income + 0.5 {
-                                Rectangle().fill(Color.primary).frame(width: 2, height: 28).offset(x: width * income / scale - 1)
-                            }
-                        }
-                    }
-                    .frame(height: 18)
+                    pairedBars(
+                        inLabel: isPayOnly ? "EARNED PAY" : "CAME IN",
+                        outLabel: isPayOnly ? (includeTaxes && data.taxes > 0.5 ? "SPENT + TAX" : "SPENDING") : "WENT OUT",
+                        inParts: inParts,
+                        outParts: outParts,
+                        income: income,
+                        used: used,
+                        left: left,
+                        leftLabel: isPayOnly ? "Kept from pay" : "Left to keep",
+                        primaryGuide: primaryGuide,
+                        overflowGuide: overflowGuide
+                    )
 
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 14, alignment: .leading)], alignment: .leading, spacing: 10) {
-                        figure(isPayOnly ? "Earned pay" : "Came in", income, nil)
-                        ForEach(parts) { part in
-                            figure(part.name, part.amount, part.color, onTap: part.onTap)
-                        }
-                        if left > 0.5 {
-                            figure(isPayOnly ? "Kept from pay" : "Left to keep or invest", left, Theme.goldDeep)
-                        } else if income > 0.5, gap < -0.5 {
-                            figure(isPayOnly ? "Over pay" : "Over income", -gap, Theme.spent)
-                        }
-                    }
+                    legendRows(
+                        inParts: inParts,
+                        outParts: outParts,
+                        income: income,
+                        used: used,
+                        left: left,
+                        over: over,
+                        isPayOnly: isPayOnly
+                    )
 
                     // Optional tax-bills pill in Pay Only mode, since checking-account tax bills often come from investment gains.
                     if isPayOnly, data.taxes > 0.5 {
@@ -217,7 +255,7 @@ struct FlowHero: View {
                         Text("Excludes \(Money.format(data.fromInvestments, cents: false)) paid out by investments and all investment gains or losses.")
                             .font(.caption).foregroundStyle(.tertiary)
                     } else if !isPayOnly {
-                        payAlone
+                        payAloneCallout
                     }
 
                     completenessStrip
@@ -331,58 +369,404 @@ struct FlowHero: View {
         return text + (data.built > 0.5 ? " Money you invested is never counted as spending." : "")
     }
 
-    /// The stricter question: never mind what investments paid out, did pay alone cover how you lived?
-    /// Shown beneath `+ Investments` mode whenever there is pay to measure against.
+    private struct BarGuide {
+        let amount: Double
+        let label: String
+        /// True when the guide drops from the right edge of the first segment (`Earned pay`) rather than the end of Bar 1.
+        let onPaySeam: Bool
+        let emphasized: Bool
+    }
+
+    /// Two stacked bars on one shared dollar scale ("Came in" directly above "Went out"),
+    /// linked by a labeled vertical drop-line so Earned Pay vs. Living Expenses reads at a glance.
     @ViewBuilder
-    private var payAlone: some View {
-        let pay = data.income, lived = data.spending
-        if pay > 0.5, lived > 0.5 {
-            let kept = pay - lived
-            let share = lived / pay
-            Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("ON YOUR PAY ALONE").font(Theme.mono(10, .bold)).tracking(1.2).foregroundStyle(.secondary)
-                    Spacer()
-                    Text(kept >= 0 ? "\(Self.percent(kept / pay)) of your pay kept" : "\(Self.percent(-kept / pay)) over your pay")
-                        .font(.callout.weight(.semibold)).foregroundStyle(kept >= 0 ? Theme.good : Theme.spent)
+    private func pairedBars(
+        inLabel: String,
+        outLabel: String,
+        inParts: [Part],
+        outParts: [Part],
+        income: Double,
+        used: Double,
+        left: Double,
+        leftLabel: String,
+        primaryGuide: BarGuide?,
+        overflowGuide: BarGuide?
+    ) -> some View {
+        let barHeight: CGFloat = 28
+        let barGap: CGFloat = 10
+        let hasTopBar = income > 0.5 && !inParts.isEmpty
+        let hasMarker = hasTopBar && (primaryGuide != nil || overflowGuide != nil)
+        let markerHeight: CGFloat = hasMarker ? 22 : 0
+        let trackHeight = (hasTopBar ? (barHeight + barGap) : 0) + barHeight + markerHeight
+        let scale = max(income, used, 1)
+
+        HStack(alignment: .top, spacing: 12) {
+            // Left column: row titles aligned cleanly with each bar, completely out of the guide line's path.
+            VStack(alignment: .leading, spacing: 0) {
+                if hasTopBar {
+                    Text(inLabel)
+                        .font(Theme.mono(9.5, .bold)).tracking(1.0).foregroundStyle(.secondary)
+                        .frame(height: barHeight, alignment: .leading)
+                    Spacer().frame(height: barGap)
                 }
-                // Pay is the track; what was needed fills it first, then what was chosen.
-                let needed = max(0, lived - data.optionalSpending), chosen = min(lived, data.optionalSpending)
-                GeometryReader { geo in
-                    let width = geo.size.width, scale = max(pay, lived)
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Theme.good.opacity(0.18)).frame(width: width * pay / scale)
+                Text(outLabel)
+                    .font(Theme.mono(9.5, .bold)).tracking(1.0).foregroundStyle(.secondary)
+                    .frame(height: barHeight, alignment: .leading)
+                if hasMarker { Spacer().frame(height: markerHeight) }
+            }
+            .frame(width: 78, alignment: .leading)
+
+            // Center column: both bars locked to one shared GeometryReader scale, with drop-down guide(s).
+            GeometryReader { geo in
+                let width = max(geo.size.width, 1)
+                let inWidth = width * CGFloat(income / scale)
+                let outWidth = width * CGFloat(used / scale)
+                let inWidths = Self.segmentWidths(for: inParts, totalWidth: inWidth, gap: 2)
+                let outWidths = Self.segmentWidths(for: outParts, totalWidth: outWidth, gap: 2)
+                let outBarY: CGFloat = hasTopBar ? (barHeight + barGap) : 0
+                let tailGap: CGFloat = used > 0.5 ? 4 : 0
+                let tailX = outWidth + tailGap
+                let tailWidth = left > 0.5 ? max(0, inWidth - tailX) : 0
+
+                let guideX: (BarGuide) -> CGFloat = { guide in
+                    if guide.onPaySeam, let firstW = inWidths.first, inParts.count > 1 {
+                        return min(width, firstW + 1)
+                    }
+                    return min(width, width * CGFloat(guide.amount / scale))
+                }
+                let primaryX = primaryGuide.map(guideX)
+                let overflowX = overflowGuide.map(guideX)
+                let showOverflowLabel: Bool = {
+                    guard let p = primaryX, let o = overflowX else { return overflowX != nil }
+                    return abs(o - p) >= 104
+                }()
+
+                ZStack(alignment: .topLeading) {
+                    // Subtle full-track backing beneath each bar so shorter bars read against the shared span.
+                    if hasTopBar {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.04))
+                            .frame(width: width, height: barHeight)
+                    }
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(0.04))
+                        .frame(width: width, height: barHeight)
+                        .offset(y: outBarY)
+
+                    // Bar 1: Came in / Earned pay.
+                    if hasTopBar {
                         HStack(spacing: 2) {
-                            Rectangle().fill(Theme.spent.opacity(0.55)).frame(width: max(2, width * needed / scale))
-                            Rectangle().fill(Theme.spent.gradient).frame(width: max(2, width * chosen / scale))
+                            ForEach(Array(inParts.enumerated()), id: \.element.id) { idx, part in
+                                let w = idx < inWidths.count ? inWidths[idx] : 0
+                                segmentBlock(part: part, width: w, height: barHeight, denominator: income)
+                            }
                         }
-                        .clipShape(Capsule())
-                        if lived > pay { Rectangle().fill(Color.primary).frame(width: 2, height: 16).offset(x: width * pay / scale - 1) }
+                        .frame(width: inWidth, height: barHeight, alignment: .leading)
+                    }
+
+                    // Bar 2 fills: Went out / Spending (drawn beneath the guide line; labels sit above the line).
+                    if !outParts.isEmpty {
+                        HStack(spacing: 2) {
+                            ForEach(Array(outParts.enumerated()), id: \.element.id) { idx, part in
+                                let w = idx < outWidths.count ? outWidths[idx] : 0
+                                segmentBlock(part: part, width: w, height: barHeight, denominator: max(income, used), showLabel: false)
+                            }
+                        }
+                        .frame(width: outWidth, height: barHeight, alignment: .leading)
+                        .offset(y: outBarY)
+                    }
+
+                    // Surplus tail: outlined gold headroom still inside Came in.
+                    if left > 0.5, tailWidth >= 4 {
+                        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        shape
+                            .fill(Theme.goldDeep.opacity(0.15))
+                            .overlay(shape.strokeBorder(Theme.goldDeep.opacity(0.85), style: StrokeStyle(lineWidth: 1.5, dash: [4, 2.5])))
+                            .overlay {
+                                if tailWidth >= 96 {
+                                    Text("+\(Self.compact(left)) left")
+                                        .font(.caption2.weight(.bold)).monospacedDigit()
+                                        .foregroundStyle(Theme.goldDeep)
+                                        .lineLimit(1)
+                                } else if tailWidth >= 50 {
+                                    Text("+\(Self.compact(left))")
+                                        .font(.caption2.weight(.bold)).monospacedDigit()
+                                        .foregroundStyle(Theme.goldDeep)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: tailWidth, height: barHeight)
+                            .offset(x: tailX, y: outBarY)
+                            .help("\(leftLabel): \(Money.format(left, cents: false)) (\(Self.percent(left / max(income, 1))))")
+                    }
+
+                    // Dashed vertical guide line(s) dropping straight from Bar 1 across Bar 2.
+                    if hasMarker {
+                        Canvas { ctx, _ in
+                            let gapTop = barHeight + 1
+                            let bar2Top = outBarY
+                            let bar2Bottom = outBarY + barHeight
+                            let lineBottom = bar2Bottom + 4
+                            var guides: [(CGFloat, Bool)] = []
+                            if let o = overflowX, let g = overflowGuide { guides.append((o, g.emphasized)) }
+                            if let p = primaryX, let g = primaryGuide { guides.append((p, g.emphasized)) }
+                            for (x, emphasized) in guides {
+                                // Gap above Bar 2 and tick below Bar 2: crisp ink dash.
+                                var outer = Path()
+                                outer.move(to: CGPoint(x: x, y: gapTop))
+                                outer.addLine(to: CGPoint(x: x, y: bar2Top))
+                                outer.move(to: CGPoint(x: x, y: bar2Bottom))
+                                outer.addLine(to: CGPoint(x: x, y: lineBottom))
+                                ctx.stroke(outer, with: .color(Color.primary.opacity(emphasized ? 0.65 : 0.38)),
+                                           style: StrokeStyle(lineWidth: 1.5, lineCap: .butt, dash: [3, 2]))
+
+                                // Across Bar 2: clean light dash over the bar fill (sits behind segment text).
+                                var inner = Path()
+                                inner.move(to: CGPoint(x: x, y: bar2Top + 1))
+                                inner.addLine(to: CGPoint(x: x, y: bar2Bottom - 1))
+                                ctx.stroke(inner, with: .color(Color.white.opacity(emphasized ? 0.8 : 0.5)),
+                                           style: StrokeStyle(lineWidth: 1.5, lineCap: .butt, dash: [3, 2.5]))
+                            }
+                        }
+                        .frame(width: width, height: trackHeight)
+                        .allowsHitTesting(false)
+                    }
+
+                    // Bar 2 labels: drawn above the dashed guide so segment text stays 100% crisp.
+                    if !outParts.isEmpty {
+                        HStack(spacing: 2) {
+                            ForEach(Array(outParts.enumerated()), id: \.element.id) { idx, part in
+                                let w = idx < outWidths.count ? outWidths[idx] : 0
+                                segmentLabel(part: part, width: w, height: barHeight)
+                            }
+                        }
+                        .frame(width: outWidth, height: barHeight, alignment: .leading)
+                        .offset(y: outBarY)
+                        .allowsHitTesting(false)
+                    }
+
+                    if hasMarker {
+                        if let p = primaryX, let g = primaryGuide {
+                            guideCallout(label: g.label, x: p, trackWidth: width, y: outBarY + barHeight + 4, emphasized: true)
+                        }
+                        if showOverflowLabel, let o = overflowX, let g = overflowGuide {
+                            guideCallout(label: g.label, x: o, trackWidth: width, y: outBarY + barHeight + 4, emphasized: false)
+                        }
                     }
                 }
-                .frame(height: 8)
-                Text((kept >= 0
-                      ? "Your pay was \(Money.format(pay, cents: false)) and you lived on \(Money.format(lived, cents: false)), \(Self.percent(share)) of it. \(kept >= 0.5 ? "\(Money.format(kept, cents: false)) of your pay was left to save." : "None of your pay was left to save.")"
-                      : "Your pay was \(Money.format(pay, cents: false)) and you lived on \(Money.format(lived, cents: false)). The other \(Money.format(-kept, cents: false)) came from what your investments paid out, or from savings.")
-                     + (chosen > 0.5 ? " \(Money.format(chosen, cents: false)) of what you lived on was chosen, not needed: dinners out, trips, things bought for pleasure. That is \(Self.percent(chosen / pay)) of your pay." : ""))
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            .frame(height: trackHeight)
+
+            // Right column: totals stacked cleanly like a receipt so In vs. Out compares vertically.
+            VStack(alignment: .trailing, spacing: 0) {
+                if hasTopBar {
+                    Text(Money.format(income, cents: false))
+                        .font(.callout.weight(.semibold)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .frame(height: barHeight, alignment: .trailing)
+                    Spacer().frame(height: barGap)
+                }
+                Text(Money.format(used, cents: false))
+                    .font(.callout.weight(.semibold)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .frame(height: barHeight, alignment: .trailing)
+                if hasMarker { Spacer().frame(height: markerHeight) }
+            }
+            .frame(width: 92, alignment: .trailing)
         }
     }
 
-    static func percent(_ fraction: Double) -> String { fraction.formatted(.percent.precision(.fractionLength(0))) }
+    @ViewBuilder
+    private func segmentBlock(part: Part, width: CGFloat, height: CGFloat, denominator: Double, showLabel: Bool = true) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let pct = denominator > 0.5 ? " (\(Self.percent(part.amount / denominator)))" : ""
+        let tip = "\(part.name): \(Money.format(part.amount, cents: false))\(pct)" + (part.onTap != nil ? " · click to open" : "")
+        let block = shape
+            .fill(part.color.gradient)
+            .overlay {
+                if showLabel { segmentLabel(part: part, width: width, height: height) }
+            }
+            .frame(width: max(0, width), height: height)
+        if let onTap = part.onTap {
+            Button(action: onTap) { block.contentShape(shape) }
+                .buttonStyle(.plain)
+                .help(tip)
+        } else {
+            block.help(tip)
+        }
+    }
 
     @ViewBuilder
-    private func figure(_ name: String, _ amount: Double, _ color: Color?, onTap: (() -> Void)? = nil) -> some View {
-        let content = VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
-                if let color { Circle().fill(color).frame(width: 7, height: 7) }
-                Text(name).font(.caption).foregroundStyle(onTap != nil ? Theme.accent : .secondary).lineLimit(1)
+    private func segmentLabel(part: Part, width: CGFloat, height: CGFloat) -> some View {
+        Group {
+            if width >= 106 {
+                Text("\(part.shortName) \(Self.compact(part.amount))")
+                    .font(.caption2.weight(.semibold)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.96))
+                    .shadow(color: .black.opacity(0.32), radius: 1.5, y: 0.5)
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+            } else if width >= 50 {
+                Text(Self.compact(part.amount))
+                    .font(.caption2.weight(.semibold)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.96))
+                    .shadow(color: .black.opacity(0.32), radius: 1.5, y: 0.5)
+                    .lineLimit(1)
+                    .padding(.horizontal, 4)
             }
+        }
+        .frame(width: max(0, width), height: height)
+    }
+
+    /// Tiny pointer tick + label anchored cleanly under a dashed drop-line, clamped so it never clips at either edge.
+    @ViewBuilder
+    private func guideCallout(label: String, x: CGFloat, trackWidth: CGFloat, y: CGFloat, emphasized: Bool) -> some View {
+        let clampedX = min(max(x, 4), max(trackWidth - 4, 4))
+        let nearLeft = clampedX < 62
+        let nearRight = clampedX > trackWidth - 62
+        ZStack(alignment: .topLeading) {
+            Image(systemName: "arrowtriangle.up.fill")
+                .font(.system(size: 5.5))
+                .foregroundStyle(Color.primary.opacity(emphasized ? 0.72 : 0.45))
+                .position(x: clampedX, y: 3)
+
+            let text = Text(label)
+                .font(.caption2.weight(emphasized ? .semibold : .medium)).monospacedDigit()
+                .foregroundStyle(emphasized ? .primary : .secondary)
+                .lineLimit(1)
+                .fixedSize()
+
+            if nearLeft {
+                text
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, max(0, clampedX - 6))
+                    .offset(y: 7)
+            } else if nearRight {
+                text
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, max(0, trackWidth - clampedX - 6))
+                    .offset(y: 7)
+            } else {
+                text
+                    .position(x: clampedX, y: 12)
+            }
+        }
+        .frame(width: trackWidth, height: 18, alignment: .topLeading)
+        .offset(y: y)
+        .allowsHitTesting(false)
+    }
+
+    /// Proportional segment widths that guarantee every non-zero segment stays visible while summing to `totalWidth` exactly.
+    private static func segmentWidths(for parts: [Part], totalWidth: CGFloat, gap: CGFloat) -> [CGFloat] {
+        guard !parts.isEmpty, totalWidth > 0 else { return [] }
+        let gaps = CGFloat(max(parts.count - 1, 0)) * gap
+        let usable = max(0, totalWidth - gaps)
+        guard usable > 0 else { return Array(repeating: 0, count: parts.count) }
+        let sum = max(parts.reduce(0) { $0 + $1.amount }, 1)
+        let minSeg = min(4.0, usable / CGFloat(parts.count))
+        var widths = parts.map { max(minSeg, usable * CGFloat($0.amount / sum)) }
+        let excess = widths.reduce(0, +) - usable
+        if excess > 0.001 {
+            let slack = widths.reduce(0) { $0 + max(0, $1 - minSeg) }
+            if slack > 0.001 {
+                widths = widths.map { w in
+                    let room = max(0, w - minSeg)
+                    return w - excess * (room / slack)
+                }
+            }
+        }
+        return widths
+    }
+
+    @ViewBuilder
+    private func legendRows(
+        inParts: [Part],
+        outParts: [Part],
+        income: Double,
+        used: Double,
+        left: Double,
+        over: Double,
+        isPayOnly: Bool
+    ) -> some View {
+        let pctBase = income > 0.5 ? income : used
+        VStack(alignment: .leading, spacing: 8) {
+            if inParts.count > 1 {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text("IN")
+                        .font(Theme.mono(9, .bold)).tracking(1.0).foregroundStyle(.tertiary)
+                        .frame(width: 28, alignment: .leading)
+                    FlowLayout(spacing: 14) {
+                        ForEach(inParts) { part in
+                            legendItem(name: part.name, amount: part.amount, color: part.color,
+                                       share: income > 0.5 ? part.amount / income : nil, onTap: part.onTap)
+                        }
+                    }
+                }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if inParts.count > 1 {
+                    Text("OUT")
+                        .font(Theme.mono(9, .bold)).tracking(1.0).foregroundStyle(.tertiary)
+                        .frame(width: 28, alignment: .leading)
+                }
+                FlowLayout(spacing: 14) {
+                    ForEach(outParts) { part in
+                        legendItem(name: part.name, amount: part.amount, color: part.color,
+                                   share: pctBase > 0.5 ? part.amount / pctBase : nil, onTap: part.onTap)
+                    }
+                    if left > 0.5 {
+                        legendItem(name: isPayOnly ? "Kept from pay" : "Left to keep",
+                                   amount: left, color: Theme.goldDeep, outlined: true,
+                                   share: income > 0.5 ? left / income : nil)
+                    } else if income > 0.5, over > 0.5 {
+                        HStack(spacing: 4) {
+                            Text(isPayOnly ? "Over pay" : "Over income")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Theme.spent)
+                            Text(Money.format(over, cents: false))
+                                .font(.caption.weight(.semibold)).monospacedDigit()
+                                .foregroundStyle(Theme.spent)
+                            Text("· \(Self.percent(over / income))")
+                                .font(.caption2.weight(.medium)).monospacedDigit()
+                                .foregroundStyle(Theme.spent.opacity(0.8))
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 2)
+                        .background(Theme.spent.opacity(0.11), in: .capsule)
+                    }
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func legendItem(
+        name: String,
+        amount: Double,
+        color: Color,
+        outlined: Bool = false,
+        share: Double? = nil,
+        onTap: (() -> Void)? = nil
+    ) -> some View {
+        let content = HStack(spacing: 5) {
+            if outlined {
+                Circle().strokeBorder(color, lineWidth: 1.8).background(Circle().fill(color.opacity(0.18)))
+                    .frame(width: 8, height: 8)
+            } else {
+                Circle().fill(color).frame(width: 8, height: 8)
+            }
+            Text(name)
+                .font(.caption)
+                .foregroundStyle(onTap != nil ? Theme.accent : .secondary)
+                .lineLimit(1)
             Text(Money.format(amount, cents: false))
-                .font(.system(size: 17, weight: .semibold, design: .rounded)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.7)
+                .font(.caption.weight(.semibold)).monospacedDigit()
+                .lineLimit(1)
+            if let share {
+                Text(Self.percent(share))
+                    .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                    .lineLimit(1)
+            }
         }
         if let onTap {
             Button(action: onTap) { content.contentShape(Rectangle()) }
@@ -391,6 +775,57 @@ struct FlowHero: View {
         } else {
             content
         }
+    }
+
+    /// Quiet single-line summary tying the dashed `Pay` guide line back to Pay Only mode, without a second mismatched bar.
+    @ViewBuilder
+    private var payAloneCallout: some View {
+        let pay = data.income, lived = data.spending
+        if pay > 0.5, lived > 0.5 {
+            let kept = pay - lived
+            let chosen = min(lived, data.optionalSpending)
+            HStack(alignment: .center, spacing: 10) {
+                Circle()
+                    .fill(kept >= 0 ? Theme.good : Theme.spent)
+                    .frame(width: 7, height: 7)
+                Text(kept >= 0
+                     ? "On pay alone: \(Money.format(pay, cents: false)) covered all \(Money.format(lived, cents: false)) lived on, leaving \(Money.format(kept, cents: false)) (\(Self.percent(kept / pay)))."
+                     : "On pay alone: \(Money.format(pay, cents: false)) covered \(Self.percent(pay / lived)) of \(Money.format(lived, cents: false)) lived on — \(Money.format(-kept, cents: false)) (\(Self.percent(-kept / pay)) over pay) came from investments or savings."
+                       + (chosen > 0.5 ? " \(Money.format(chosen, cents: false)) was chosen." : ""))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if hasBasisChoice {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) { store.overviewIncomeBasis = .payOnly }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Pay Only")
+                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("Zoom into earned pay vs. everyday spending without investment income")
+                }
+            }
+            .padding(.horizontal, 11).padding(.vertical, 8)
+            .background(Color.primary.opacity(0.035), in: .rect(cornerRadius: 8, style: .continuous))
+        }
+    }
+
+    static func percent(_ fraction: Double) -> String { fraction.formatted(.percent.precision(.fractionLength(0))) }
+
+    private static func compact(_ v: Double) -> String {
+        let a = abs(v)
+        let s = a >= 1_000_000 ? String(format: "$%.2fM", a / 1_000_000)
+            : a >= 10_000 ? String(format: "$%.0fK", a / 1000)
+            : a >= 1_000 ? String(format: "$%.1fK", a / 1000)
+            : String(format: "$%.0f", a)
+        return v < 0 ? "−" + s : s
     }
 
 }
