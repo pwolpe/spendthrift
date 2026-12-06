@@ -168,7 +168,7 @@ enum SourceLocator {
     /// The file as a table: a CSV or spreadsheet as it is, a Quicken file as its list of transactions.
     static func sheet(at url: URL, ext: String) -> Sheet? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        let head = String(data: data.prefix(400), encoding: .utf8) ?? ""
+        let head = String(decoding: data.prefix(400), as: UTF8.self).uppercased()
         if ["ofx", "qfx", "qbo"].contains(ext) || head.contains("OFXHEADER") || head.contains("<OFX>") { return quicken(data) }
         guard let table = ext == "xlsx" ? try? Spreadsheet.table(from: url) : try? CSVTable(data: data) else { return nil }
         let width = max(table.columnCount, table.rows.map(\.count).max() ?? 0)
@@ -178,19 +178,13 @@ enum SourceLocator {
 
     private static func quicken(_ data: Data) -> Sheet? {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else { return nil }
-        func value(_ tag: String, in body: String) -> String {
-            guard let start = body.range(of: "<\(tag)>", options: .caseInsensitive) else { return "" }
-            let rest = body[start.upperBound...]
-            let end = rest.firstIndex(where: { $0 == "<" || $0.isNewline }) ?? rest.endIndex
-            return rest[..<end].trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "&amp;", with: "&")
-        }
-        let rows = text.components(separatedBy: "<STMTTRN>").dropFirst().map { block -> [String] in
-            let body = block.components(separatedBy: "</STMTTRN>")[0]
-            let posted = value("DTPOSTED", in: body).prefix(8)
+        let rows = OFX.blocks(in: text).map { block -> [String] in
+            let body = String(block)
+            let posted = (OFX.value("DTPOSTED", in: body) ?? OFX.value("DTUSER", in: body) ?? "").prefix(8)
             let day = posted.count == 8 ? "\(posted.prefix(4))-\(posted.dropFirst(4).prefix(2))-\(posted.suffix(2))" : String(posted)
-            return [day, value("NAME", in: body), value("MEMO", in: body), value("TRNAMT", in: body)]
+            return [day, OFX.value("NAME", in: body).map(OFX.decode) ?? "", OFX.value("MEMO", in: body).map(OFX.decode) ?? "", OFX.value("TRNAMT", in: body) ?? ""]
         }
-        return Sheet(header: ["Posted", "Name", "Memo", "Amount"], rows: Array(rows),
+        return Sheet(header: ["Posted", "Name", "Memo", "Amount"], rows: rows,
                      note: "A Quicken file is written for programs, not people. This is its list of transactions.")
     }
 
@@ -204,7 +198,7 @@ enum SourceLocator {
         var dayCache: [String: Bool] = [:]
         func isTheDay(_ cell: String) -> Bool {
             if let known = dayCache[cell] { return known }
-            let trimmed = String(cell.trimmingCharacters(in: .whitespaces).prefix(10))
+            let trimmed = cell.trimmingCharacters(in: .whitespaces)
             let match = cell.hasPrefix(target.date) || formats.contains { f in
                 DateParsing.parse(trimmed, format: f).map { DateParsing.iso.string(from: $0) == target.date } ?? false
             }

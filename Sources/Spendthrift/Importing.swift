@@ -65,7 +65,8 @@ enum StatementReader {
             return .ready(try OFX.parse(data, fallbackName: accountName(for: url)))
         default:
             // Some banks hand out OFX with a .txt or .csv name.
-            if let head = String(data: data.prefix(400), encoding: .utf8), head.contains("OFXHEADER") || head.contains("<OFX>") {
+            let head = String(decoding: data.prefix(400), as: UTF8.self).uppercased()
+            if head.contains("OFXHEADER") || head.contains("<OFX>") {
                 return .ready(try OFX.parse(data, fallbackName: accountName(for: url)))
             }
             let table = ext == "xlsx" ? try Spreadsheet.table(from: url) : try CSVTable(data: data)
@@ -131,13 +132,28 @@ enum StatementReader {
 /// OFX comes in two flavours (old SGML without closing tags, and XML). Both put each value
 /// right after its tag, so reading "<TAG>value" up to the next "<" handles either.
 enum OFX {
+    /// Splits OFX transaction blocks case-insensitively (`<STMTTRN>` … `</STMTTRN>`).
+    static func blocks(in text: String) -> [Substring] {
+        var out: [Substring] = []
+        var cursor = text.startIndex
+        while let open = text.range(of: "<STMTTRN>", options: .caseInsensitive, range: cursor..<text.endIndex) {
+            let bodyStart = open.upperBound
+            let end = text.range(of: "</STMTTRN>", options: .caseInsensitive, range: bodyStart..<text.endIndex)?.lowerBound
+                ?? text.range(of: "<STMTTRN>", options: .caseInsensitive, range: bodyStart..<text.endIndex)?.lowerBound
+                ?? text.endIndex
+            out.append(text[bodyStart..<end])
+            cursor = end
+        }
+        return out
+    }
+
     static func parse(_ data: Data, fallbackName: String) throws -> ParsedStatement {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             throw CSVTable.ReadError.unreadable
         }
         var rows: [CanonicalRow] = []
-        for block in text.components(separatedBy: "<STMTTRN>").dropFirst() {
-            let body = block.components(separatedBy: "</STMTTRN>")[0]
+        for bodySub in blocks(in: text) {
+            let body = String(bodySub)
             guard let rawDate = value("DTPOSTED", in: body) ?? value("DTUSER", in: body), rawDate.count >= 8,
                   let date = DateParsing.parse(String(rawDate.prefix(8)), format: "yyyyMMdd"),
                   let amount = value("TRNAMT", in: body).flatMap(MoneyParsing.parse) else { continue }
@@ -162,7 +178,7 @@ enum OFX {
         return ParsedStatement(rows: rows, signature: "ofx:\((org ?? "").lowercased()):\(digits ?? "")", suggestedName: name)
     }
 
-    private static func value(_ tag: String, in text: String) -> String? {
+    static func value(_ tag: String, in text: String) -> String? {
         guard let start = text.range(of: "<\(tag)>", options: .caseInsensitive) else { return nil }
         let rest = text[start.upperBound...]
         let end = rest.firstIndex(where: { $0 == "<" || $0.isNewline }) ?? rest.endIndex
@@ -170,7 +186,7 @@ enum OFX {
         return v.isEmpty ? nil : v
     }
 
-    private static func decode(_ s: String) -> String {
+    static func decode(_ s: String) -> String {
         s.replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&apos;", with: "'")
             .replacingOccurrences(of: "&quot;", with: "\"")

@@ -163,6 +163,18 @@ enum PDFStatement {
         return table
     }
 
+    private static let summaryMoneyRE = try! NSRegularExpression(pattern: #"[\d,]+\.\d{2}"#)
+    private static let summaryLabelLock = NSLock()
+    nonisolated(unsafe) private static var summaryLabelREs: [String: NSRegularExpression] = [:]
+    private static func summaryLabelRE(_ label: String) -> NSRegularExpression? {
+        summaryLabelLock.lock(); defer { summaryLabelLock.unlock() }
+        if let cached = summaryLabelREs[label] { return cached }
+        let pattern = "(?im)(?:^|\\s)(?:" + label + ")((?:\\s+[-+]?\\s?\\$?[\\d,]+\\.\\d{2}\\b)+)"
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        summaryLabelREs[label] = re
+        return re
+    }
+
     /// Do the rows add up to the card's printed account summary? Money out must equal purchases plus
     /// cash advances, balance transfers, fees and interest; money in must equal payments and credits.
     static func matchesAccountSummary(_ text: String, rows: [CanonicalRow]) -> Bool {
@@ -170,15 +182,14 @@ enum PDFStatement {
         // summaries (Amex: Pay In Full, Pay Over Time, Account Total); any one that fits will do.
         // Every amount on the rest of the line counts: Amex prints three columns ("Total New Charges
         // $0.00 $2,384.41 $2,384.41": pay in full, pay over time, total), and the total is the last.
+        let nsText = NSRange(text.startIndex..., in: text)
         func amounts(_ label: String) -> [Double] {
-            let pattern = "(?im)(?:^|\\s)(?:" + label + ")((?:\\s+[-+]?\\s?\\$?[\\d,]+\\.\\d{2}\\b)+)"
-            guard let re = try? NSRegularExpression(pattern: pattern),
-                  let money = try? NSRegularExpression(pattern: "[\\d,]+\\.\\d{2}") else { return [] }
+            guard let re = summaryLabelRE(label) else { return [] }
             var found: [Double] = []
-            for m in re.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            for m in re.matches(in: text, range: nsText) {
                 guard let r = Range(m.range(at: 1), in: text) else { continue }
                 let run = String(text[r])
-                for token in money.matches(in: run, range: NSRange(run.startIndex..., in: run)) {
+                for token in summaryMoneyRE.matches(in: run, range: NSRange(run.startIndex..., in: run)) {
                     if let tr = Range(token.range, in: run), let value = MoneyParsing.parse(String(run[tr])) { found.append(value) }
                 }
             }
@@ -252,20 +263,38 @@ enum PDFStatement {
                                   "M&T Bank", "Fifth Third", "Huntington", "BMO", "Marcus", "Morgan Stanley", "Merrill",
                                   "E*TRADE", "Vanguard", "Robinhood", "Wealthfront", "Betterment", "Silicon Valley Bank"]
 
+    private static let issuerRegexes: [(name: String, re: NSRegularExpression)] = issuers.compactMap { name in
+        (try? NSRegularExpression(pattern: "\\b" + NSRegularExpression.escapedPattern(for: name) + "\\b", options: .caseInsensitive)).map { (name, $0) }
+    }
+    private static let pointsPaidRE = try! NSRegularExpression(pattern: #"(?m)^(\d\d)/(\d\d) .{4,70}? (\d[\d,]*\.\d\d) ([\d,]+)\s*$"#)
+    private static let detectLast4RE = try! NSRegularExpression(pattern: #"(?:ending in|account ending|acct ending|account number|account #|card number)[^0-9]{0,40}?(?:[x*•\d]{1,}[\s-]){0,3}(\d{4,5})\b"#, options: .caseInsensitive)
+    private static let phoneSuffixRE = try! NSRegularExpression(pattern: #"(?:\b1[\s.-])?\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]$"#)
+    private static let namedPeriodRE = try! NSRegularExpression(pattern: #"\b([A-Z][a-z]{2})[a-z]*\.? (\d{1,2})(?:, (\d{4}))?\s*(?:[–—-]|through|to)?\s*([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}), (\d{4})"#)
+    private static let slashedPeriodRE = try! NSRegularExpression(pattern: #"(\d{1,2}/\d{1,2}/\d{2,4}) ?(?:[–—-]|through|to) ?(\d{1,2}/\d{1,2}/\d{2,4})"#)
+    private static let numericDateRE = try! NSRegularExpression(pattern: #"\b(\d{1,2}/\d{1,2}/(?:\d{4}|\d{2}))\b"#)
+    private static let namedDateRE = try! NSRegularExpression(pattern: #"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4})\b"#)
+    private static let fileFullDateRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)"#)
+    private static let fileMonthRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.](0[1-9]|1[0-2])(?!\d)"#)
+    private static let fileYearRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})(?!\d)"#)
+    private static let moneyRE = try! NSRegularExpression(pattern: moneyToken)
+    private static let ledgerStyleRE = try! NSRegularExpression(pattern: #"(?im)^.*total (?:withdrawals|checks)[^\n]*\d ?-(?: .*)?$"#)
+    private static let ledgerHeadingRE = try! NSRegularExpression(pattern: #"(?im)^(?:\d+ )?total ([a-z][a-z &]+?) \$[\d,]+\.\d\d"#)
+    private static let checkTripleRE = try! NSRegularExpression(pattern: #"(\d{2,7})\*? (\d{1,2}/\d{1,2}) \$?([\d,]+\.\d\d)"#)
+    private static let yearLeadRE = try! NSRegularExpression(pattern: #"^(19|20)\d\d\b"#)
+
     static func detectIssuer(_ text: String) -> String? {
         let head = String(text.prefix(6000))
         // Web addresses are the most reliable clue ("americanexpress.com" on an Amex Platinum statement).
         let domains = [("americanexpress.com", "American Express"), ("chase.com", "Chase"), ("citi.com", "Citi"),
                        ("capitalone.com", "Capital One"), ("bankofamerica.com", "Bank of America"),
                        ("wellsfargo.com", "Wells Fargo"), ("discover.com", "Discover"), ("usbank.com", "U.S. Bank")]
-        let lower = head.lowercased()
         var best: (String, String.Index)?
         for (domain, name) in domains {
-            if let r = lower.range(of: domain), best == nil || r.lowerBound < best!.1 { best = (name, r.lowerBound) }
+            if let r = head.range(of: domain, options: .caseInsensitive), best == nil || r.lowerBound < best!.1 { best = (name, r.lowerBound) }
         }
-        for name in issuers {
-            let pattern = "(?i)\\b" + NSRegularExpression.escapedPattern(for: name) + "\\b"
-            if let r = head.range(of: pattern, options: .regularExpression), best == nil || r.lowerBound < best!.1 {
+        let nsHead = NSRange(head.startIndex..., in: head)
+        for (name, re) in issuerRegexes {
+            if let m = re.firstMatch(in: head, range: nsHead), let r = Range(m.range, in: head), best == nil || r.lowerBound < best!.1 {
                 best = (name, r.lowerBound)
             }
         }
@@ -279,9 +308,8 @@ enum PDFStatement {
     static func removePointsPaid(_ rows: [CanonicalRow], text: String) -> [CanonicalRow] {
         guard let start = text.range(of: "shop with points activity", options: .caseInsensitive) else { return rows }
         let section = String(text[start.lowerBound...].prefix(3_000))
-        guard let re = try? NSRegularExpression(pattern: #"(?m)^(\d\d)/(\d\d) .{4,70}? (\d[\d,]*\.\d\d) ([\d,]+)\s*$"#) else { return rows }
         var paid: [(day: String, amount: Double)] = []
-        for m in re.matches(in: section, range: NSRange(section.startIndex..., in: section)) {
+        for m in pointsPaidRE.matches(in: section, range: NSRange(section.startIndex..., in: section)) {
             func group(_ i: Int) -> String { Range(m.range(at: i), in: section).map { String(section[$0]) } ?? "" }
             guard let amount = Double(group(3).replacingOccurrences(of: ",", with: "")),
                   let points = Double(group(4).replacingOccurrences(of: ",", with: "")), abs(points - amount * 100) <= 1 else { continue }
@@ -303,13 +331,14 @@ enum PDFStatement {
     /// as good as verified). Rarely the bank printed a changed balance and no lines; that is kept
     /// too, marked as not adding up, because the month is still accounted for.
     static func emptyStatement(_ text: String) -> StatementCheck? {
-        func amount(after label: String) -> String? {
-            guard let r = text.range(of: "(?i)\\b(?:\(label)) balance[^0-9$-]{0,40}-?\\$?\\s?([0-9][0-9,]*\\.[0-9]{2})", options: .regularExpression) else { return nil }
-            return text[r].range(of: #"[0-9][0-9,]*\.[0-9]{2}$"#, options: .regularExpression).map { String(text[r][$0]) }
+        func amount(after label: String) -> Double? {
+            guard let r = text.range(of: "(?i)\\b(?:\(label)) balance[^0-9$-]{0,40}(-?\\$?\\s?-?[0-9][0-9,]*\\.[0-9]{2})", options: .regularExpression) else { return nil }
+            guard let num = text[r].range(of: #"-?\$?\s?-?[0-9][0-9,]*\.[0-9]{2}$"#, options: .regularExpression) else { return nil }
+            return MoneyParsing.parse(String(text[r][num]))
         }
         guard !statementMonths(text).isEmpty, let opening = amount(after: "beginning|previous|opening"),
               let closing = amount(after: "ending|new|closing") else { return nil }
-        return opening == closing ? .verified : .mismatch("the balance changed, but the statement lists no transactions")
+        return abs(opening - closing) < 0.005 ? .verified : .mismatch("the balance changed, but the statement lists no transactions")
     }
 
     /// Banks name downloads after the account as it is today ("20260125-statements-1234-.pdf",
@@ -322,17 +351,16 @@ enum PDFStatement {
     }
 
     static func detectLast4(_ text: String) -> String? {
-        let pattern = #"(?i)(?:ending in|account ending|acct ending|account number|account #|card number)[^0-9]{0,40}?(?:[x*•\d]{1,}[\s-]){0,3}(\d{4,5})\b"#
         // A label whose number isn't in the text ("Account Number:" with the digits drawn so they
         // can't be copied) can reach past it to the next figure, often the bank's phone number
         // ("Service Center: 1-800-935-9935"). Four digits that end a phone number are not an account.
-        let phone = #"(?:\b1[\s.-])?\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]$"#
-        let found = (try? NSRegularExpression(pattern: pattern))?
+        let found = detectLast4RE
             .matches(in: text, range: NSRange(text.startIndex..., in: text))
             .compactMap { Range($0.range(at: 1), in: text) }
             .first { r in
                 let start = text.index(r.lowerBound, offsetBy: -12, limitedBy: text.startIndex) ?? text.startIndex
-                return text[start..<r.lowerBound].range(of: phone, options: .regularExpression) == nil
+                let prefix = String(text[start..<r.lowerBound])
+                return phoneSuffixRE.firstMatch(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)) == nil
             }
         guard let r = found else {
             // "Primary Account: 000012345678901" (Chase checking)
@@ -348,36 +376,39 @@ enum PDFStatement {
     /// months it touches. A month with a statement but no purchases is covered, not missing.
     static func statementMonths(_ text: String) -> [String] {
         guard let period = statementPeriod(text) else { return [] }
-        return Array(Set([Month(date: period.start).key, Month(date: period.end).key])).sorted()
+        var m = Month(date: period.start), end = Month(date: period.end)
+        var out: [String] = []
+        while m <= end { out.append(m.key); m = m.adding(1) }
+        return out
     }
 
     /// The first and last day of the billing period a statement prints.
     static func statementPeriod(_ text: String) -> (start: Date, end: Date)? {
         let head = String(text.prefix(8000))
         let cal = Calendar.current
+        func validDate(year: Int, month: Int, day: Int) -> Date? {
+            let dc = DateComponents(year: year, month: month, day: day)
+            guard dc.isValidDate(in: cal) else { return nil }
+            return cal.date(from: dc)
+        }
         func result(_ start: Date, _ end: Date) -> (start: Date, end: Date)? {
             let days = cal.dateComponents([.day], from: start, to: end).day ?? 0
             return (20...40).contains(days) ? (start, end) : nil
         }
-        let named = #"\b([A-Z][a-z]{2})[a-z]*\.? (\d{1,2})(?:, (\d{4}))?\s*(?:[–—-]|through|to)?\s*([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}), (\d{4})"#
-        if let re = try? NSRegularExpression(pattern: named) {
-            for m in re.matches(in: head, range: NSRange(head.startIndex..., in: head)) {
-                func group(_ i: Int) -> String? { Range(m.range(at: i), in: head).map { String(head[$0]) } }
-                guard let m1 = group(1).flatMap({ monthNames.firstIndex(of: $0.lowercased()) }), let d1 = group(2).flatMap(Int.init),
-                      let m2 = group(4).flatMap({ monthNames.firstIndex(of: $0.lowercased()) }), let d2 = group(5).flatMap(Int.init),
-                      let y2 = group(6).flatMap(Int.init) else { continue }
-                let y1 = group(3).flatMap(Int.init) ?? (m1 > m2 ? y2 - 1 : y2)
-                if let start = cal.date(from: DateComponents(year: y1, month: m1 + 1, day: d1)),
-                   let end = cal.date(from: DateComponents(year: y2, month: m2 + 1, day: d2)), let period = result(start, end) { return period }
-            }
+        let nsHead = NSRange(head.startIndex..., in: head)
+        for m in namedPeriodRE.matches(in: head, range: nsHead) {
+            func group(_ i: Int) -> String? { Range(m.range(at: i), in: head).map { String(head[$0]) } }
+            guard let m1 = group(1).flatMap({ monthNames.firstIndex(of: $0.lowercased()) }), let d1 = group(2).flatMap(Int.init),
+                  let m2 = group(4).flatMap({ monthNames.firstIndex(of: $0.lowercased()) }), let d2 = group(5).flatMap(Int.init),
+                  let y2 = group(6).flatMap(Int.init) else { continue }
+            let y1 = group(3).flatMap(Int.init) ?? (m1 > m2 ? y2 - 1 : y2)
+            if let start = validDate(year: y1, month: m1 + 1, day: d1),
+               let end = validDate(year: y2, month: m2 + 1, day: d2), let period = result(start, end) { return period }
         }
-        let slashed = #"(\d{1,2}/\d{1,2}/\d{2,4}) ?(?:[–—-]|through|to) ?(\d{1,2}/\d{1,2}/\d{2,4})"#
-        if let re = try? NSRegularExpression(pattern: slashed) {
-            for m in re.matches(in: head, range: NSRange(head.startIndex..., in: head)) {
-                guard let a = Range(m.range(at: 1), in: head), let b = Range(m.range(at: 2), in: head),
-                      let start = slashDate(String(head[a])), let end = slashDate(String(head[b])), let period = result(start, end) else { continue }
-                return period
-            }
+        for m in slashedPeriodRE.matches(in: head, range: nsHead) {
+            guard let a = Range(m.range(at: 1), in: head), let b = Range(m.range(at: 2), in: head),
+                  let start = slashDate(String(head[a])), let end = slashDate(String(head[b])), let period = result(start, end) else { continue }
+            return period
         }
         return nil
     }
@@ -390,8 +421,8 @@ enum PDFStatement {
         return (DateParsing.iso.string(from: period.start), DateParsing.iso.string(from: period.end))
     }
 
-    /// The latest full date printed on the statement, used to fill in missing years.
-    static func detectClosingDate(_ text: String) -> Date? {
+    /// Explicit closing or period-end date printed with a label.
+    private static func explicitClosingDate(_ text: String) -> Date? {
         // "Billing Period: 10/08/26-11/06/26" (Citi) or "Opening/Closing Date 10/04/26 - 11/03/26" (Chase): the end date.
         if let r = text.range(of: #"(?i)(billing period|statement period|opening/closing date)[:\s]+\d{1,2}/\d{1,2}/\d{2,4}\s*[-–]\s*(\d{1,2}/\d{1,2}/\d{2,4})"#,
                               options: .regularExpression) {
@@ -410,16 +441,21 @@ enum PDFStatement {
             if let d = slashDate(s),
                Calendar.current.component(.year, from: d) >= 2000 { return d }
         }
+        return nil
+    }
+
+    /// The latest full date printed on the statement, used to fill in missing years.
+    static func detectClosingDate(_ text: String) -> Date? {
+        if let explicit = explicitClosingDate(text) { return explicit }
+        if let end = statementPeriod(text)?.end { return end }
         var dates: [Date] = []
-        let numeric = try! NSRegularExpression(pattern: #"\b(\d{1,2}/\d{1,2}/(?:\d{4}|\d{2}))\b"#)
-        let named = try! NSRegularExpression(pattern: #"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4})\b"#)
         let ns = NSRange(text.startIndex..., in: text)
-        for m in numeric.matches(in: text, range: ns) {
+        for m in numericDateRE.matches(in: text, range: ns) {
             guard let r = Range(m.range(at: 1), in: text) else { continue }
             let s = String(text[r])
             if let d = slashDate(s) { dates.append(d) }
         }
-        for m in named.matches(in: text, range: ns) {
+        for m in namedDateRE.matches(in: text, range: ns) {
             guard let r = Range(m.range(at: 1), in: text) else { continue }
             let s = String(text[r]).replacingOccurrences(of: ".", with: "")
             for f in ["MMMM d, yyyy", "MMM d, yyyy"] {
@@ -433,21 +469,19 @@ enum PDFStatement {
     /// When the statement closes: the date it prints, else the end of its period, else a date in its file name
     /// ("20260125-statements-1234-.pdf", "Statement_2026-01.pdf", "2026"). Nil when nothing says.
     static func closingDate(text: String, fileName: String) -> Date? {
-        if let printed = detectClosingDate(text) ?? statementPeriod(text)?.end { return printed }
+        if let printed = detectClosingDate(text) { return printed }
         let limit = Date.now.addingTimeInterval(45 * 24 * 3600)
         func group(_ m: NSTextCheckingResult, _ i: Int) -> Int? { Range(m.range(at: i), in: fileName).flatMap { Int(fileName[$0]) } }
         let cal = Calendar.current
         let range = NSRange(fileName.startIndex..., in: fileName)
         var found: Date?
-        if let re = try? NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)"#),
-           let m = re.firstMatch(in: fileName, range: range), let y = group(m, 1), let mo = group(m, 2), let d = group(m, 3) {
-            found = cal.date(from: DateComponents(year: y, month: mo, day: d))
-        } else if let re = try? NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.](0[1-9]|1[0-2])(?!\d)"#),
-                  let m = re.firstMatch(in: fileName, range: range), let y = group(m, 1), let mo = group(m, 2),
+        if let m = fileFullDateRE.firstMatch(in: fileName, range: range), let y = group(m, 1), let mo = group(m, 2), let d = group(m, 3) {
+            let dc = DateComponents(year: y, month: mo, day: d)
+            if dc.isValidDate(in: cal) { found = cal.date(from: dc) }
+        } else if let m = fileMonthRE.firstMatch(in: fileName, range: range), let y = group(m, 1), let mo = group(m, 2),
                   let first = cal.date(from: DateComponents(year: y, month: mo, day: 1)) {
             found = cal.date(byAdding: DateComponents(month: 1, day: -1), to: first)
-        } else if let re = try? NSRegularExpression(pattern: #"(?<!\d)(20\d{2})(?!\d)"#),
-                  let m = re.firstMatch(in: fileName, range: range), let y = group(m, 1) {
+        } else if let m = fileYearRE.firstMatch(in: fileName, range: range), let y = group(m, 1) {
             found = cal.date(from: DateComponents(year: y, month: 12, day: 31))
         }
         return found.flatMap { $0 <= limit ? $0 : nil }
@@ -506,7 +540,12 @@ enum PDFStatement {
         var sectionIsCredit = false
         var sectionTitle = ""
         var sectionSum = 0.0, sectionCount = 0
-        let moneyRE = try! NSRegularExpression(pattern: moneyToken)
+        let cal = Calendar.current
+        let closingYear = cal.component(.year, from: closing)
+        let closingMonth = cal.component(.month, from: closing)
+        func leading(_ tokens: ArraySlice<String>) -> (Date, Int)? {
+            leadingDate(tokens, cal: cal, closingYear: closingYear, closingMonth: closingMonth)
+        }
         let isMoney: (String) -> Bool = { t in
             moneyRE.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil
         }
@@ -518,15 +557,15 @@ enum PDFStatement {
         // There the section says the direction, and the line underneath belongs to the row above:
         // it is never a heading, even when it holds a word like "credit" or "payment".
         // (In a month with no withdrawals the telltale minus is on the checks total instead.)
-        let ledgerStyle = text.range(of: #"(?im)^.*total (?:withdrawals|checks)[^\n]*\d ?-(?: .*)?$"#, options: .regularExpression) != nil
+        let nsText = NSRange(text.startIndex..., in: text)
+        let ledgerStyle = ledgerStyleRE.firstMatch(in: text, range: nsText) != nil
         // Its sections are the things it prints totals for ("Total Deposits and Credits $…").
         var ledgerHeadings: Set<String> = []
-        if ledgerStyle, let re = try? NSRegularExpression(pattern: #"(?im)^(?:\d+ )?total ([a-z][a-z &]+?) \$[\d,]+\.\d\d"#) {
-            for m in re.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+        if ledgerStyle {
+            for m in ledgerHeadingRE.matches(in: text, range: nsText) {
                 if let r = Range(m.range(at: 1), in: text) { ledgerHeadings.insert(text[r].lowercased()) }
             }
         }
-        let checkTriple = try! NSRegularExpression(pattern: #"(\d{2,7})\*? (\d{1,2}/\d{1,2}) \$?([\d,]+\.\d\d)"#)
         /// The row a detail line would belong to (the one just read), and how many it has taken.
         var detailFor: Int?
         var detailsTaken = 0
@@ -547,7 +586,7 @@ enum PDFStatement {
             guard description.filter(\.isLetter).count >= (ledgerStyle ? 2 : 3),
                   !isSummaryLine(description) else { return }
             // "February 11, 2026" in a sentence is a date, not a charge dated Feb 11 called "2026 …".
-            if description.range(of: #"^(19|20)\d\d\b"#, options: .regularExpression) != nil { return }
+            if yearLeadRE.firstMatch(in: description, range: NSRange(description.startIndex..., in: description)) != nil { return }
             // A sentence that happens to begin with a date ("February 11, 2026 on the statement closing
             // date…") or a summary label beside one ("April 8, 2025 Payments - $42.45") is not a charge.
             if Self.isProse(description) { return }
@@ -610,11 +649,14 @@ enum PDFStatement {
                 if tokens.count == 1, isMoney(tokens[0]), tokens[0].contains("$"), let dollars = parseMoney(tokens[0]),
                    index == out.rows.count - 1 {
                     sectionSum += abs(dollars) - abs(out.rows[index].amount)
-                    out.rows[index].amount = ((sectionIsCredit && dollars > 0 ? -dollars : dollars) * 100).rounded() / 100
+                    var amount = dollars
+                    if sectionIsCredit && amount > 0 && !signsAsPrinted { amount = -amount }
+                    if ledgerStyle { amount = sectionIsCredit ? -abs(dollars) : abs(dollars) }
+                    out.rows[index].amount = (amount * 100).rounded() / 100
                     foreignCandidate = nil
                     continue
                 }
-                if foreignLinesLeft <= 0 || hasMoney || leadingDate(tokens, closing: closing) != nil { foreignCandidate = nil }
+                if foreignLinesLeft <= 0 || hasMoney || leading(tokens[...]) != nil { foreignCandidate = nil }
             }
             // An amount on a line of its own finishes the pending charge.
             if let p = pending {
@@ -627,7 +669,7 @@ enum PDFStatement {
                 }
                 // Statement credits name the merchant on the next line ("…Entertainment Credit" / "NEW YORK TIMES").
                 if p.linesWaited == 0, p.description.lowercased().contains("credit"), !hasMoney,
-                   leadingDate(tokens, closing: closing) == nil, line.filter(\.isLetter).count >= 4 {
+                   leading(tokens[...]) == nil, line.filter(\.isLetter).count >= 4 {
                     pending?.description += " " + line
                 }
                 pending?.linesWaited += 1
@@ -639,7 +681,7 @@ enum PDFStatement {
                 if let heading = ledgerHeadings.first(where: { lower.hasPrefix($0) }) {
                     updateSection(heading)
                     detailFor = nil
-                } else if let row = detailFor, leadingDate(tokens, closing: closing) == nil {
+                } else if let row = detailFor, leading(tokens[...]) == nil {
                     // Up to two lines under a row say who it was ("PAYMENT TO: STEPHEN MITCHELL" / "ID: 123");
                     // a line of digits is a reference number, and the page's footer ends it.
                     let furniture = ["page ", "total", "www.", "account statement", "account activity", "date description", "24 hour"].contains(where: lower.hasPrefix)
@@ -656,9 +698,9 @@ enum PDFStatement {
             detailFor = nil
             // Checks are listed two to a line: "139 03/11 $16,550.00 141 03/28 $2,750.00".
             if ledgerStyle, sectionTitle.lowercased().hasPrefix("checks paid"), tokens.first?.lowercased() != "total" {
-                for m in checkTriple.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+                for m in checkTripleRE.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
                     func group(_ i: Int) -> String { Range(m.range(at: i), in: line).map { String(line[$0]) } ?? "" }
-                    if let (date, _) = leadingDate([group(2)], closing: closing), let amount = parseMoney(group(3)) {
+                    if let (date, _) = leading([group(2)][...]), let amount = parseMoney(group(3)) {
                         add(date, "Check #\(group(1))", amount)
                     }
                 }
@@ -666,16 +708,16 @@ enum PDFStatement {
             }
             if !hasMoney {
                 // A date at the very start begins a charge whose amount comes later.
-                if let (date, used) = leadingDate(tokens, closing: closing) {
-                    var rest = Array(tokens.dropFirst(used))
-                    if let (_, used2) = leadingDate(rest, closing: closing) { rest.removeFirst(used2) }
+                if let (date, used) = leading(tokens[...]) {
+                    var rest = tokens.dropFirst(used)
+                    if let (_, used2) = leading(rest) { rest = rest.dropFirst(used2) }
                     let description = rest.joined(separator: " ")
                     // "10/15/26 10/18/26" (hotel arrival/departure) is detail, not a new charge.
                     // ("February 11, 2026 on the statement closing date" is a sentence, not a charge.)
                     // ("Feb 12, 2025 - Mar 14, 2025 31 days in Billing Cycle" is a date range, not a charge.)
                     if description.filter(\.isLetter).count >= 3, !Self.isProse(description),
                        description.first.map({ $0.isLetter || $0.isNumber }) == true,
-                       description.range(of: #"^(19|20)\d\d\b"#, options: .regularExpression) == nil { pending = (date, description, 0) }
+                       yearLeadRE.firstMatch(in: description, range: NSRange(description.startIndex..., in: description)) == nil { pending = (date, description, 0) }
                 } else if pending == nil, line.count < 70 {
                     updateSection(line)
                 }
@@ -686,7 +728,7 @@ enum PDFStatement {
             // (Ten digits: a store number such as "DUNKIN #365296" is a real purchase.)
             if tokens.contains(where: { $0.hasPrefix("#") && $0.count >= 10 && $0.dropFirst().allSatisfy(\.isNumber) }) { continue }
 
-            guard let start = (0..<min(tokens.count, 7)).first(where: { leadingDate(Array(tokens[$0...]), closing: closing) != nil }) else { continue }
+            guard let start = (0..<min(tokens.count, 7)).first(where: { leading(tokens[$0...]) != nil }) else { continue }
             var checkNumber: String?
             if start > 0 {
                 // "178 02/23 180.00" under Checks Paid.
@@ -697,10 +739,10 @@ enum PDFStatement {
                 }
                 tokens.removeFirst(start)
             }
-            guard let (date, used) = leadingDate(tokens, closing: closing) else { continue }
+            guard let (date, used) = leading(tokens[...]) else { continue }
             tokens.removeFirst(used)
             // A second (posting) date often follows.
-            if let (_, used2) = leadingDate(tokens, closing: closing) { tokens.removeFirst(used2) }
+            if let (_, used2) = leading(tokens[...]) { tokens.removeFirst(used2) }
 
             var trailing: [String] = []
             while let last = tokens.last, isMoney(last), trailing.count < 2 { trailing.insert(tokens.removeLast(), at: 0) }
@@ -751,18 +793,20 @@ enum PDFStatement {
     }
 
     /// Accepts "10/14", "10/14/26", "10/14/2026" or "Oct 14". Returns the date and tokens consumed.
-    private static func leadingDate(_ tokens: [String], closing: Date) -> (Date, Int)? {
+    private static func leadingDate(_ tokens: ArraySlice<String>, cal: Calendar, closingYear: Int, closingMonth: Int) -> (Date, Int)? {
         guard var first = tokens.first else { return nil }
         // "11/03/26*" marks a posting date on Amex statements.
         while first.hasSuffix("*") { first.removeLast() }
-        let cal = Calendar.current
-        let closingYear = cal.component(.year, from: closing)
-        let closingMonth = cal.component(.month, from: closing)
 
+        func validDate(year: Int, month: Int, day: Int) -> Date? {
+            let dc = DateComponents(year: year, month: month, day: day)
+            guard dc.isValidDate(in: cal) else { return nil }
+            return cal.date(from: dc)
+        }
         func withYear(month: Int, day: Int) -> Date? {
             guard (1...12).contains(month), (1...31).contains(day) else { return nil }
             let year = month > closingMonth ? closingYear - 1 : closingYear
-            return cal.date(from: DateComponents(year: year, month: month, day: day))
+            return validDate(year: year, month: month, day: day)
         }
 
         let parts = first.split(separator: "/")
@@ -774,13 +818,17 @@ enum PDFStatement {
             if parts.count == 2, let m = Int(parts[0]), let d = Int(parts[1]), let date = withYear(month: m, day: d) { return (date, 1) }
             return nil
         }
+        let i0 = tokens.startIndex
         if tokens.count >= 2, let mi = monthNames.firstIndex(of: String(first.lowercased().prefix(3))),
-           first.count <= 5, let day = Int(tokens[1].trimmingCharacters(in: CharacterSet(charactersIn: ","))),
+           first.count <= 5, let day = Int(tokens[tokens.index(after: i0)].trimmingCharacters(in: CharacterSet(charactersIn: ","))),
            let date = withYear(month: mi + 1, day: day) {
             // "Sep 16, 2026 PAYPAL…" (Coinbase): the year is printed, so use it.
-            if tokens.count >= 3, tokens[2].count == 4, let year = Int(tokens[2]), (1990...2100).contains(year),
-               let exact = cal.date(from: DateComponents(year: year, month: mi + 1, day: day)) {
-                return (exact, 3)
+            if tokens.count >= 3 {
+                let third = tokens[tokens.index(i0, offsetBy: 2)]
+                if third.count == 4, let year = Int(third), (1990...2100).contains(year),
+                   let exact = validDate(year: year, month: mi + 1, day: day) {
+                    return (exact, 3)
+                }
             }
             return (date, 2)
         }

@@ -11,6 +11,12 @@ enum KeywordExtractor {
         "SUMUP *", "SUMUP*", "SUMUP  *", "ZETTLE_*", "ZETTLE *", "IZ *", "IZ*", "CLOVER*", "CLV*", "STRIPE*", "STRIPE *", "SHOPIFY*", "WPY*", "EB *", "FSP*", "BLT*", "TOCK AT*", "TOCK AT", "TOCK*", "LEVELUP*", "RESY*", "OLO*", "CHOWNOW*", "MINDBODY*", "VAGARO*", "BKG*", "WWW.", "DNH*",
     ]
 
+    private static let wireLeadRE = try! NSRegularExpression(pattern: #"^(?:DOMESTIC|INCOMING|OUTGOING|INT.?L|INTERNATIONAL)\b[A-Z ]*?\bWIRED?\b(?: FUNDS)?(?:[ -]+(?:DEBIT|CREDIT|OUT|IN))?\s+"#)
+    private static let wireWordRE = try! NSRegularExpression(pattern: #"\bWIRE\b"#)
+    private static let wireEndRE = try! NSRegularExpression(pattern: #"\s(REF|ORG|IMAD|TRN|BNF|OBI|SSN|ID)\s?[:/]"#)
+    private static let cardPurchaseLeadRE = try! NSRegularExpression(pattern: #"^(?:RECURRING )?CARD PURCHASE(?: WITH PIN| RETURN)? \d{1,2}/\d{1,2} "#)
+    private static let cardPurchaseTailRE = try! NSRegularExpression(pattern: #" CARD \d{4}$"#)
+
     static func keyword(for description: String) -> String { keyword(for: description, maxTokens: 3) }
 
     /// Who a wire went to. A bank prints every wire the same way ("Consumer Online International Wire
@@ -18,18 +24,22 @@ enum KeywordExtractor {
     /// Returns the recipient named after "A/C:", upper case, a few words: enough to tell recipients apart.
     static func wireRecipient(_ description: String) -> String? {
         let upper = description.uppercased()
+        guard upper.contains("WIRE") else { return nil }
+        let nsUpper = NSRange(upper.startIndex..., in: upper)
         // Another bank's way: "DOMESTIC MANUAL WIRE ACME DESIGN LLC", "INT'L WIRED FUNDS OUT SAMPLE RECIPIENT".
         if upper.range(of: "A/C:") == nil,
-           let lead = upper.range(of: #"^(?:DOMESTIC|INCOMING|OUTGOING|INT.?L|INTERNATIONAL)\b[A-Z ]*?\bWIRED?\b(?: FUNDS)?(?:[ -]+(?:DEBIT|CREDIT|OUT|IN))?\s+"#, options: .regularExpression) {
+           let m = wireLeadRE.firstMatch(in: upper, range: nsUpper), let lead = Range(m.range, in: upper) {
             let words = upper[lead.upperBound...].split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
                 .filter { !$0.allSatisfy(\.isNumber) }
             let name = words.prefix(4).joined(separator: " ")
             return name.count >= 3 ? name : nil
         }
-        guard upper.range(of: #"\bWIRE\b"#, options: .regularExpression) != nil, let start = upper.range(of: "A/C:") else { return nil }
+        guard wireWordRE.firstMatch(in: upper, range: nsUpper) != nil, let start = upper.range(of: "A/C:") else { return nil }
         var rest = String(upper[start.upperBound...])
         // The recipient ends where the next labelled field begins.
-        if let end = rest.range(of: #"\s(REF|ORG|IMAD|TRN|BNF|OBI|SSN|ID)\s?[:/]"#, options: .regularExpression) { rest = String(rest[..<end.lowerBound]) }
+        if let m = wireEndRE.firstMatch(in: rest, range: NSRange(rest.startIndex..., in: rest)), let end = Range(m.range, in: rest) {
+            rest = String(rest[..<end.lowerBound])
+        }
         let words = rest.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
             .filter { !$0.allSatisfy(\.isNumber) }
         let name = words.prefix(4).joined(separator: " ")
@@ -81,9 +91,12 @@ enum KeywordExtractor {
         var original = description.uppercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
         // A bank account's debit card: "Card Purchase With Pin 03/01 Publix Super Mar 482 … Card 1234".
         // The shop is what's between the date and the card number.
-        if let lead = original.range(of: #"^(?:RECURRING )?CARD PURCHASE(?: WITH PIN| RETURN)? \d{1,2}/\d{1,2} "#, options: .regularExpression) {
+        if original.contains("CARD PURCHASE"),
+           let m = cardPurchaseLeadRE.firstMatch(in: original, range: NSRange(original.startIndex..., in: original)),
+           let lead = Range(m.range, in: original) {
             original = String(original[lead.upperBound...])
-            if let tail = original.range(of: #" CARD \d{4}$"#, options: .regularExpression) { original = String(original[..<tail.lowerBound]) }
+            if let tm = cardPurchaseTailRE.firstMatch(in: original, range: NSRange(original.startIndex..., in: original)),
+               let tail = Range(tm.range, in: original) { original = String(original[..<tail.lowerBound]) }
         }
         var s = stripPrefixes(original)
         if let star = s.firstIndex(of: "*") {
@@ -170,10 +183,14 @@ struct PhraseTable: Sendable {
     /// The position in the list of the earliest name found as a whole word in `text` (any case),
     /// among those `allowed` lets through.
     func firstIndex(in text: String, where allowed: (Int) -> Bool = { _ in true }) -> Int? {
-        let t = Array(text.uppercased().utf8)
+        firstIndex(inUppercasedUTF8: Array(text.uppercased().utf8), where: allowed)
+    }
+
+    func firstIndex(inUppercasedUTF8 t: [UInt8], where allowed: (Int) -> Bool = { _ in true }) -> Int? {
         var best: Int?
         for position in t.indices {
-            for i in byFirstByte[Int(t[position])] where best == nil || i < best! {
+            for i in byFirstByte[Int(t[position])] {
+                if let best, i >= best { break }
                 let e = entries[i]
                 guard position + e.bytes.count <= t.count, allowed(i) else { continue }
                 if e.boundaryBefore, position > 0, PhraseTable.isWordByte(t[position - 1]) { continue }
@@ -185,7 +202,7 @@ struct PhraseTable: Sendable {
                 }
                 var same = true
                 for k in 1..<max(1, e.bytes.count) where t[position + k] != e.bytes[k] { same = false; break }
-                if same { best = i }
+                if same { best = i; break }
             }
         }
         return best
@@ -377,28 +394,29 @@ enum KnownMerchants {
         "MCDONALD", "WENDY", "DOMINO", "KOHL", "MACY", "DUNKIN", "BINNY", "EXXON", "UBER", "YOUTUBE", "TRADER JOE", "CON ED",
         "DELTA AIR", "AMERICAN AIR", "ALASKA AIR", "HOTEL", "PIZZA", "CAFE", "COFFEE", "RESTAURANT", "GRILL", "BAKERY", "SUSHI",
         "SALON", "BARBER", "CINEMA", "THEATER", "THEATRE", "DONATION", "CHURCH", "DENTAL", "ORTHODONT", "PEDIATRIC", "DERMATOLOG",
-        "OPTOMETR", "PHARMAC", "AUTOPAY", "EPAY", "TRANSFER", "PAYROLL", "OVERDRAFT",
+        "OPTOMETR", "PHARMAC", "PHARMACY", "AUTOPAY", "EPAY", "TRANSFER", "PAYROLL", "OVERDRAFT",
         "INTERACTIVE BROK", "CARDMEMBER SERV", "TAX REF", "DIVIDEND", "DISTRIBUTION", "CAPITAL GAIN", "ATM WITHDRAW",
     ]
     private static let listTable = PhraseTable(list.map { ($0.pattern, $0.name) }, openEnded: openEnded)
     private static let flowTable = PhraseTable(flows.map { ($0.pattern, $0.name) }, openEnded: openEnded)
+    private static let isGenericRow: [Bool] = list.map { genericNames.contains($0.name) }
 
     /// `generic: false` returns only specific businesses (Starbucks, Con Edison…); `true` only generic words.
     /// - amount: positive = money out. Needed for the direction-dependent rules above.
     static func match(_ description: String, amount: Double? = nil, generic: Bool) -> Suggestion? {
         var d = description.uppercased()
         // Words that merely begin like a brand: a "MOBILE DEPOSIT" is not a Mobil station.
-        d = d.replacingOccurrences(of: "MOBILE DEPOSIT", with: "DEPOSIT BY PHONE")
-        if !generic, let found = flowTable.firstIndex(in: d, where: { i in
+        if d.contains("MOBILE DEPOSIT") { d = d.replacingOccurrences(of: "MOBILE DEPOSIT", with: "DEPOSIT BY PHONE") }
+        let bytes = Array(d.utf8)
+        if !generic, let found = flowTable.firstIndex(inUppercasedUTF8: bytes, where: { i in
             let rule = flows[i]
             return rule.flow == 0 || amount == nil || (rule.flow > 0) == ((amount ?? 0) > 0)
         }) {
             let hit = flows[found]
             return Suggestion(name: hit.name, category: hit.category, source: .knownMerchant)
         }
-        guard let found = listTable.firstIndex(in: d) else { return nil }
+        guard let found = listTable.firstIndex(inUppercasedUTF8: bytes, where: { isGenericRow[$0] == generic }) else { return nil }
         let hit = list[found]
-        guard genericNames.contains(hit.name) == generic else { return nil }
         let name = generic ? KeywordExtractor.displayName(for: description) : hit.name
         return Suggestion(name: name, category: hit.category, source: .knownMerchant)
     }
@@ -444,21 +462,54 @@ enum Timeout {
     private final class Gate: @unchecked Sendable {
         private let lock = NSLock()
         private var claimed = false
-        func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if claimed { return false }; claimed = true; return true }
+        private var cancelled = false
+        private var tasks: [Task<Void, Never>] = []
+        func register(_ task: Task<Void, Never>) {
+            lock.lock()
+            let stop = claimed || cancelled
+            if !stop { tasks.append(task) }
+            lock.unlock()
+            if stop { task.cancel() }
+        }
+        func claim() -> Bool {
+            lock.lock()
+            if claimed { lock.unlock(); return false }
+            claimed = true
+            let toCancel = tasks
+            tasks.removeAll()
+            lock.unlock()
+            for t in toCancel { t.cancel() }
+            return true
+        }
+        func cancelAll() {
+            lock.lock()
+            cancelled = true
+            let toCancel = tasks
+            tasks.removeAll()
+            lock.unlock()
+            for t in toCancel { t.cancel() }
+        }
     }
 
-    /// Returns nil if `work` hasn't finished after `seconds`. (The stalled call is abandoned, not awaited.)
+    /// Returns nil if `work` hasn't finished after `seconds` (or if the caller is cancelled).
     static func run<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable () async -> T?) async -> T? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
-            let gate = Gate()
-            Task {
-                let value = await work()
-                if gate.claim() { continuation.resume(returning: value) }
+        guard !Task.isCancelled else { return nil }
+        let gate = Gate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+                let worker = Task {
+                    let value = await work()
+                    if gate.claim() { continuation.resume(returning: value) }
+                }
+                let timer = Task {
+                    try? await Task.sleep(for: .seconds(seconds))
+                    if gate.claim() { continuation.resume(returning: nil) }
+                }
+                gate.register(worker)
+                gate.register(timer)
             }
-            Task {
-                try? await Task.sleep(for: .seconds(seconds))
-                if gate.claim() { continuation.resume(returning: nil) }
-            }
+        } onCancel: {
+            gate.cancelAll()
         }
     }
 }

@@ -74,18 +74,27 @@ enum Spreadsheet {
         let strings = unzip(url, entry: "xl/sharedStrings.xml").map(SharedStrings.parse) ?? []
         var rows = Sheet.parse(sheetXML, strings: strings)
         guard !rows.isEmpty else { throw CSVTable.ReadError.empty }
-        // Excel stores dates as day counts (46300 = a day in 2026). Convert columns that are all such numbers.
+        // Excel stores dates as day counts (46300 = a day in 2026). Convert columns whose data rows are such numbers.
+        var widthCounts: [Int: Int] = [:]
+        for r in rows where r.count >= 3 { widthCounts[r.count, default: 0] += 1 }
+        let tableWidth = widthCounts.max { $0.value < $1.value || ($0.value == $1.value && $0.key < $1.key) }?.key ?? (rows.map(\.count).max() ?? 0)
+        let tableStart = rows.firstIndex { $0.count == tableWidth } ?? 0
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
         let width = rows.map(\.count).max() ?? 0
         for column in 0..<width {
-            let values = rows.dropFirst().compactMap { $0.count > column && !$0[column].isEmpty ? $0[column] : nil }
-            guard values.count >= 1, values.allSatisfy({ v in Double(v).map { $0 >= 32874 && $0 <= 73050 } ?? false }) else { continue }
-            let header = rows[0].count > column ? rows[0][column].lowercased() : ""
-            guard header.contains("date") || header.contains("posted") || values.allSatisfy({ !$0.contains(".") }) else { continue }
+            let headerRow = tableStart < rows.count && column < rows[tableStart].count ? rows[tableStart][column] : ""
+            let firstIsSerial = Double(headerRow).map { $0 >= 32874 && $0 <= 73050 } ?? false
+            let dataStart = firstIsSerial ? tableStart : min(tableStart + 1, rows.count)
+            let values = rows[dataStart...].compactMap { $0.count > column && !$0[column].isEmpty ? $0[column] : nil }
+            let serials = values.filter { v in Double(v).map { $0 >= 32874 && $0 <= 73050 } ?? false }
+            guard !values.isEmpty, serials.count * 10 >= values.count * 9 else { continue }
+            let header = firstIsSerial ? "" : headerRow.lowercased()
+            guard header.contains("date") || header.contains("posted") || serials.allSatisfy({ !$0.contains(".") }) else { continue }
             guard !header.contains("amount"), !header.contains("balance"), !header.contains("number"), !header.contains("check") else { continue }
-            for r in rows.indices.dropFirst() where rows[r].count > column {
-                if let serial = Double(rows[r][column]) {
+            for r in dataStart..<rows.count where rows[r].count > column {
+                if let serial = Double(rows[r][column]), serial >= 32874, serial <= 73050 {
                     let date = Date(timeIntervalSince1970: (serial - 25569) * 86_400)
-                    var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
                     let c = utc.dateComponents([.year, .month, .day], from: date)
                     rows[r][column] = String(format: "%04d-%02d-%02d", c.year ?? 2000, c.month ?? 1, c.day ?? 1)
                 }
@@ -101,7 +110,7 @@ enum Spreadsheet {
         process.arguments = ["-p", url.path, entry]
         let out = Pipe()
         process.standardOutput = out
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -148,7 +157,7 @@ enum Spreadsheet {
             switch name {
             case "v", "t": inValue = false
             case "c":
-                let text = type == "s" ? (Int(value).flatMap { $0 < strings.count ? strings[$0] : nil } ?? "") : value
+                let text = type == "s" ? (Int(value).flatMap { strings.indices.contains($0) ? strings[$0] : nil } ?? "") : value
                 while row.count < column { row.append("") }
                 if row.count == column { row.append(text) } else { row[column] = text }
             case "row": rows.append(row)

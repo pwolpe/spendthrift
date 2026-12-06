@@ -5,6 +5,54 @@ import Foundation
 enum CSV {
     /// RFC 4180-ish parser: quoted fields, escaped quotes, CRLF, BOM.
     static func parse(_ text: String, delimiter: Character = ",") -> [[String]] {
+        guard let delimByte = delimiter.asciiValue else {
+            return parseUnicode(text, delimiter: delimiter)
+        }
+        let bytes = Array(text.utf8)
+        var i = 0
+        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF { i = 3 }
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field: [UInt8] = []
+        field.reserveCapacity(64)
+        var inQuotes = false
+        @inline(__always) func finishField() -> String {
+            let s = String(decoding: field, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            field.removeAll(keepingCapacity: true)
+            return s
+        }
+        @inline(__always) func finishRow() {
+            row.append(finishField())
+            if !row.allSatisfy(\.isEmpty) { rows.append(row) }
+            row.removeAll(keepingCapacity: true)
+        }
+        while i < bytes.count {
+            let b = bytes[i]
+            if inQuotes {
+                if b == 0x22 { // "
+                    if i + 1 < bytes.count, bytes[i + 1] == 0x22 { field.append(0x22); i += 1 }
+                    else { inQuotes = false }
+                } else {
+                    field.append(b)
+                }
+            } else if b == 0x22, field.allSatisfy({ $0 == 0x20 || $0 == 0x09 }) {
+                field.removeAll(keepingCapacity: true)
+                inQuotes = true
+            } else if b == delimByte {
+                row.append(finishField())
+            } else if b == 0x0A || b == 0x0D { // \n or \r
+                if b == 0x0D, i + 1 < bytes.count, bytes[i + 1] == 0x0A { i += 1 }
+                finishRow()
+            } else {
+                field.append(b)
+            }
+            i += 1
+        }
+        if !field.isEmpty || !row.isEmpty { finishRow() }
+        return rows
+    }
+
+    private static func parseUnicode(_ text: String, delimiter: Character) -> [[String]] {
         var rows: [[String]] = []
         var row: [String] = []
         var field = ""
@@ -21,7 +69,8 @@ enum CSV {
                 } else {
                     field.append(c)
                 }
-            } else if c == "\"" {
+            } else if c == "\"", field.allSatisfy(\.isWhitespace) {
+                field = ""
                 inQuotes = true
             } else if c == delimiter {
                 row.append(field); field = ""
@@ -47,7 +96,7 @@ enum CSV {
     }
 
     static func escape(_ s: String) -> String {
-        if s.contains(where: { $0 == "," || $0 == "\"" || $0 == "\n" }) {
+        if s.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) {
             return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
         return s
@@ -191,14 +240,22 @@ enum DateParsing {
     /// Nil for anything unusual (including a day whose midnight a clock change skips), which the
     /// formatter then handles.
     static func isoDay(_ s: String) -> Date? {
-        let b = Array(s.utf8)
-        guard b.count == 10, b[4] == 45, b[7] == 45 else { return nil }
-        func number(_ range: Range<Int>) -> Int? {
-            var n = 0
-            for i in range { guard b[i] >= 48, b[i] <= 57 else { return nil }; n = n * 10 + Int(b[i] - 48) }
-            return n
+        let utf8 = s.utf8
+        guard utf8.count == 10 else { return nil }
+        var it = utf8.makeIterator()
+        @inline(__always) func digit() -> Int? {
+            guard let b = it.next(), b >= 48, b <= 57 else { return nil }
+            return Int(b - 48)
         }
-        guard let year = number(0..<4), let month = number(5..<7), let day = number(8..<10), (1...12).contains(month), year >= 1900 else { return nil }
+        guard let y0 = digit(), let y1 = digit(), let y2 = digit(), let y3 = digit(),
+              it.next() == 45,
+              let m0 = digit(), let m1 = digit(),
+              it.next() == 45,
+              let d0 = digit(), let d1 = digit() else { return nil }
+        let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let month = m0 * 10 + m1
+        let day = d0 * 10 + d1
+        guard (1...12).contains(month), year >= 1900 else { return nil }
         let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
         guard day >= 1, day <= [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] else { return nil }
         // Days since 1970-01-01 in the proleptic Gregorian calendar.
@@ -245,21 +302,27 @@ enum DateParsing {
 }
 
 enum MoneyParsing {
+    private static let europeanDecimalRE = try! NSRegularExpression(pattern: #"^\d{1,3}(\.\d{3})*,\d{1,2}$|^\d+,\d{1,2}$"#)
+    private static let junkTokens = ["$", "€", "£", "USD", "EUR", "GBP", "CHF", " ", "\u{00A0}", "'"]
+
     static func parse(_ raw: String) -> Double? {
         var s = raw.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return nil }
         var negative = false
         if s.hasPrefix("(") && s.hasSuffix(")") { negative = true; s = String(s.dropFirst().dropLast()) }
         if s.hasSuffix("-") { negative = true; s.removeLast() }
-        for junk in ["$", "€", "£", "USD", "EUR", "GBP", "CHF", " ", "\u{00A0}", "'"] { s = s.replacingOccurrences(of: junk, with: "") }
+        for junk in junkTokens where s.contains(junk) { s = s.replacingOccurrences(of: junk, with: "") }
         if s.hasPrefix("-") { negative.toggle(); s.removeFirst() }
+        if s.hasPrefix("+") { s.removeFirst() }
         // Much of the world writes 1.234,56. A comma followed by exactly one or two digits at the very
         // end is a decimal comma (nobody writes thousands that way); the dots before it are separators.
-        if s.range(of: #"^\d{1,3}(\.\d{3})*,\d{1,2}$|^\d+,\d{1,2}$"#, options: .regularExpression) != nil {
-            s = s.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+        if s.contains(",") {
+            if europeanDecimalRE.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil {
+                s = s.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+            } else {
+                s = s.replacingOccurrences(of: ",", with: "")
+            }
         }
-        s = s.replacingOccurrences(of: ",", with: "")
-        if s.hasPrefix("+") { s.removeFirst() }
         guard s.contains(where: \.isNumber), let v = Double(s), v.isFinite else { return nil }
         return negative ? -v : v
     }
@@ -315,9 +378,8 @@ enum ColumnDetector {
             }
         }
         if description == nil {
-            description = textCandidates.max { a, b in
-                score(table.values(a)) < score(table.values(b))
-            }
+            let scored = textCandidates.map { (col: $0, score: score(table.values($0))) }
+            description = scored.max { $0.score < $1.score }?.col
         }
         guard let description else { return nil }
 
