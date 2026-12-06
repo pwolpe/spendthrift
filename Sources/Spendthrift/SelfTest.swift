@@ -1024,6 +1024,18 @@ enum SelfTest {
         let verdict = FlowHero.verdict(for: year)
         check("the stamp matches the sum", year.totalIncome <= 0.5 ? verdict == .unknown
               : verdict == .even ? abs(year.surplus) < year.totalIncome * 0.01 : (verdict == .within) == (year.surplus > 0))
+        let payVerdict = FlowHero.verdict(for: year, basis: .payOnly, includeTaxes: false)
+        let payGap = year.payGap(includingTaxes: false)
+        check("pay-only verdict excludes investments and matches earned pay minus spending",
+              year.income <= 0.5 ? payVerdict == .unknown
+              : payVerdict == .even ? abs(payGap) < year.income * 0.01 : (payVerdict == .within) == (payGap > 0))
+        check("earned pay mini-bars add up to earned pay", near(run.reduce(0) { $0 + $1.earned }, year.income))
+        let ttmPoints = CashFlowData.rollingTTM(in: store, includingCurrentMonth: store.ttmIncludeCurrentMonth)
+        if let lastTTM = ttmPoints.last {
+            let ttmFlow = CashFlowData(store: store, period: .last12)
+            check("rolling TTM endpoint matches Last 12 Months pay, spending and taxes",
+                  near(lastTTM.pay, ttmFlow.income) && near(lastTTM.spending, ttmFlow.spending) && near(lastTTM.taxes, ttmFlow.taxes))
+        }
         check("money kept apart is counted nowhere else", Set(store.transactions.map(\.id)).isDisjoint(with: store.setApart.map(\.id)))
         check("every charge falls in a month the app knows", store.transactions.allSatisfy { store.months.contains($0.month) })
         check("charges are kept oldest first, each in the month of its day", zip(store.transactions, store.transactions.dropFirst()).allSatisfy { $0.date <= $1.date }

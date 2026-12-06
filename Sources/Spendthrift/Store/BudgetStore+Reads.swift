@@ -9,17 +9,24 @@ extension BudgetStore {
     /// Only what the page shows is given. `basis` changes whenever the figures do.
     func overviewFacts(_ data: CashFlowData, period: ReportPeriod) -> (basis: String, facts: [String]) {
         let money = { (v: Double) in Money.format(v, cents: false) }
-        var facts = ["Stretch: \(data.title).",
+        let basisMode = overviewIncomeBasis
+        let includeTaxes = payOnlyIncludesTaxes
+        var facts = ["Stretch: \(data.title)\(data.dateRangeLabel.isEmpty ? "" : " (\(data.dateRangeLabel))").",
+                     "Focus: \(basisMode == .payOnly ? "earned pay alone, excluding investment gains, losses and payouts" : "all income including investment payouts").",
                      "Came in, all told: \(money(data.totalIncome)), of which pay was \(money(data.income)) and investments paid out \(money(data.fromInvestments)).",
                      "Income taxes paid: \(money(data.taxes)). Lived on: \(money(data.spending)). Loan interest: \(money(data.loanInterest)).",
                      data.surplus >= 0 ? "Left to keep or invest after all of that: \(money(data.surplus))." : "Lived on \(money(-data.surplus)) more than came in.",
                      "Money put into investments (not spending, still theirs): \(money(data.built))."]
         if data.income > 0.5 {
-            let gap = data.income - data.spending
-            facts.append(gap >= 0 ? "Against pay alone: lived on \(FlowHero.percent(data.spending / data.income)) of pay, \(money(gap)) of pay left."
-                                  : "Against pay alone: lived on \(money(-gap)) more than pay (\(FlowHero.percent(-gap / data.income)) over); investments or savings covered that.")
+            let payUsed = data.spending + (includeTaxes ? data.taxes : 0)
+            let gap = data.income - payUsed
+            facts.append(gap >= 0 ? "Against pay alone\(includeTaxes && data.taxes > 0.5 ? " (including income taxes)" : ""): lived on \(FlowHero.percent(payUsed / data.income)) of pay, \(money(gap)) of pay left."
+                                  : "Against pay alone\(includeTaxes && data.taxes > 0.5 ? " (including income taxes)" : ""): lived on \(money(-gap)) more than pay (\(FlowHero.percent(-gap / data.income)) over); investments or savings covered that.")
             if data.optionalSpending > 0.5 {
                 facts.append("Of what was lived on, \(money(data.optionalSpending)) was chosen rather than needed (dining out, travel, things for pleasure): \(FlowHero.percent(data.optionalSpending / data.income)) of pay.")
+            }
+            if data.storySpending > 0.5 {
+                facts.append("Trips and one-off events accounted for \(money(data.storySpending)) of spending.")
             }
         }
         if let why = changes(in: period) {
@@ -34,7 +41,7 @@ extension BudgetStore {
             facts.append("Ways to save found: \(ideas.count), worth \(money(ideas.reduce(0) { $0 + $1.yearly })) a year together; the largest: \(ideas.prefix(2).map { "\($0.title) (\(money($0.yearly)) a year)" }.joined(separator: "; ")).")
         }
         // (The last line is the style the sentences are written in: change it and they are written again.)
-        return (Self.basis(of: facts + ["style: the conclusion only, once"]), facts)
+        return (Self.basis(of: facts + ["style: the conclusion only, once", "basis:\(basisMode.rawValue)|tax:\(includeTaxes)"]), facts)
     }
 
     /// Changes whenever any fact a sentence is written from changes: a hash of all of them.

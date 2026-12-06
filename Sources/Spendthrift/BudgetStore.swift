@@ -118,9 +118,29 @@ final class BudgetStore {
     var transactionFilter = TransactionFilter()
     /// What is typed in the box on the Transactions page (kept while a payee opened from it is on screen).
     var transactionSearch = ""
+    /// Which income counts toward the Overview verdict: earned pay alone, or pay plus investment payouts.
+    enum IncomeBasis: String, CaseIterable, Identifiable {
+        case payOnly = "Pay Only"
+        case withInvestments = "+ Investments"
+        var id: String { rawValue }
+    }
     /// The Overview looks at one month or at a whole year; the same page either way.
     /// The Overview opens on the long view (the last twelve months); a single month is one click away.
     var overviewShowsYear = ProcessInfo.processInfo.environment["SPENDTHRIFT_MONTH"] == nil
+    var overviewIncomeBasis: IncomeBasis = {
+        UserDefaults.standard.string(forKey: "overviewIncomeBasis").flatMap(IncomeBasis.init(rawValue:)) ?? .payOnly
+    }() {
+        didSet { UserDefaults.standard.set(overviewIncomeBasis.rawValue, forKey: "overviewIncomeBasis") }
+    }
+    var payOnlyIncludesTaxes: Bool = UserDefaults.standard.bool(forKey: "payOnlyIncludesTaxes") {
+        didSet { UserDefaults.standard.set(payOnlyIncludesTaxes, forKey: "payOnlyIncludesTaxes") }
+    }
+    var ttmIncludeCurrentMonth: Bool = UserDefaults.standard.bool(forKey: "ttmIncludeCurrentMonth") {
+        didSet {
+            UserDefaults.standard.set(ttmIncludeCurrentMonth, forKey: "ttmIncludeCurrentMonth")
+            reportCache[.last12] = nil
+        }
+    }
     var pendingImports: [PendingImport] = []
     /// Something the person must be told at launch (e.g. data restored from a backup).
     var startupNotice: String?

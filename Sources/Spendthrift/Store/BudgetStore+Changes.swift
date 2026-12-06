@@ -13,13 +13,16 @@ extension BudgetStore {
 
     /// The same for the last twelve months (or one calendar year) against the twelve before.
     func changes(in period: ReportPeriod) -> ChangeEngine.Explanation? {
-        let key = "period-\(period.id)"
+        let key = "period-\(period.id)-\(period == .last12 && ttmIncludeCurrentMonth ? 1 : 0)"
         if let kept = changeCache[key] { return kept }
         var made: ChangeEngine.Explanation?
         switch period {
         case .last12:
             // The same twelve months the verdict above it is about, so the page never gives two totals for one stretch.
-            if let end = months.last { made = ChangeEngine.explainYear(endingAt: end, in: transactions, stories: stories) }
+            if !months.isEmpty {
+                let end = ReportPeriod.ttmWindow(in: self).end
+                made = ChangeEngine.explainYear(endingAt: end, in: transactions, stories: stories)
+            }
         case .year(let year):
             made = ChangeEngine.explainYear(endingAt: Month(year: year, month: 12), label: String(year), in: transactions, stories: stories)
         }

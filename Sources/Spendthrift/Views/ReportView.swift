@@ -15,6 +15,26 @@ enum ReportPeriod: Hashable, Identifiable {
         case .last12: "Last 12 Months"
         }
     }
+
+    /// The exact 12-month trailing window, preferring the last 12 completed months so an in-progress
+    /// calendar month (e.g. rent cleared before payday) doesn't distort the TTM picture.
+    struct TTMWindow: Equatable {
+        let start: Month
+        let end: Month
+        /// Non-nil when the newest month on file is the current calendar month and earlier months exist.
+        let inProgress: Month?
+        let excludedInProgress: Bool
+    }
+
+    @MainActor static func ttmWindow(in store: BudgetStore) -> TTMWindow {
+        let latest = store.months.last ?? Month(date: .now)
+        let now = Month(date: .now)
+        let hasEarlier = store.months.contains { $0 < now }
+        let inProgress: Month? = (latest == now && hasEarlier) ? now : nil
+        let excluded = inProgress != nil && !store.ttmIncludeCurrentMonth
+        let end = excluded ? now.adding(-1) : latest
+        return TTMWindow(start: end.adding(-11), end: end, inProgress: inProgress, excludedInProgress: excluded)
+    }
 }
 
 /// Everything the Year in Review shows, computed once from the store's transactions.
@@ -88,9 +108,8 @@ struct ReportData {
         case .year(let y):
             inPeriod = { $0.year == y }
         case .last12:
-            let end = store.months.last ?? Month(date: .now)
-            let start = end.adding(-11)
-            inPeriod = { $0 >= start && $0 <= end }
+            let w = ReportPeriod.ttmWindow(in: store)
+            inPeriod = { $0 >= w.start && $0 <= w.end }
         }
         let txns = all.filter { inPeriod($0.month) }
         let monthList = Array(Set(txns.map(\.month))).sorted()
@@ -177,7 +196,7 @@ struct ReportData {
 
     @MainActor static func periods(for store: BudgetStore) -> [ReportPeriod] {
         let years = Array(Set(store.months.map(\.year))).sorted(by: >)
-        return years.map { .year($0) } + (store.months.count > 1 && years.count > 1 ? [.last12] : [])
+        return years.map { .year($0) } + (store.months.count > 1 ? [.last12] : [])
     }
 }
 

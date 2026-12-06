@@ -19,14 +19,30 @@ struct CashFlowData {
         var net: Double { moneyIn - moneyOut }
     }
 
+    /// One point on a rolling 12-month pay-vs-spending trend line (strictly excluding investment flows).
+    struct RollingTTMPoint: Identifiable, Hashable {
+        var id: Month { month }
+        let month: Month
+        let pay: Double
+        let spending: Double
+        let taxes: Double
+        func gap(includingTaxes: Bool) -> Double { pay - spending - (includingTaxes ? taxes : 0) }
+    }
+
     let period: ReportPeriod
     /// The stretch in words: "2026", "Last 12 Months", "November 2026".
     let title: String
     let months: [Month]
+    /// Exact window for `.last12`, nil for single months and calendar years.
+    let ttmWindow: ReportPeriod.TTMWindow?
     let income: Double
     let spending: Double
     /// Part of `spending`: what was chosen rather than needed (dinners out, trips, things for pleasure).
     let optionalSpending: Double
+    /// Part of `spending`: charges belonging to detected trips and one-off events.
+    let storySpending: Double
+    /// Part of `spending`: optional spending outside detected trips and events (so Needs + Choices + Trips = Spending).
+    let optionalNonStorySpending: Double
     /// Part of `spending`: payments to cards whose statements aren't added.
     let uncoveredCards: Double
     let taxes: Double
@@ -34,10 +50,24 @@ struct CashFlowData {
     let investmentOut: Double
     let transfersHidden: Double
     let unsortedIn: Double
+    let missingStatementCount: Int
+    let missingAccountCount: Int
     let bars: [MonthBar]
     let investmentLines: [Line]
     let incomeLines: [Line]
     let byInvestmentCategory: [(category: Category, moneyIn: Double, moneyOut: Double)]
+
+    /// Baseline everyday needs: everything lived on that wasn't discretionary choices or trips/events.
+    var neededSpending: Double { max(0, spending - storySpending - optionalNonStorySpending) }
+    var monthSpan: Int { max(1, months.count) }
+    /// Exact span label for multi-month windows (e.g. "Dec 2025 – Nov 2026"), empty for single months.
+    var dateRangeLabel: String {
+        guard months.count > 1, let first = months.first, let last = months.last else { return "" }
+        return "\(first.shortName) \(first.year == last.year ? "" : String(first.year) + " ")– \(last.shortName) \(last.year)"
+            .replacingOccurrences(of: "  ", with: " ")
+    }
+    /// Earned pay minus everyday spending (and optionally checking-account tax bills), strictly excluding investments.
+    func payGap(includingTaxes: Bool = false) -> Double { income - spending - (includingTaxes ? taxes : 0) }
 
     // What each dollar did. Money that went out is not all one thing: some was lived on, some was
     // owed, and some was put to work and is still his. The page keeps those apart.
@@ -74,25 +104,30 @@ struct CashFlowData {
     static let laneColors: [Color] = [Category.income.color, Theme.spent, Category.taxes.color, Category.investmentIncome.color, Theme.goldDeep]
 
     @MainActor init(store: BudgetStore, period: ReportPeriod) {
+        let window: ReportPeriod.TTMWindow?
         let inPeriod: (Month) -> Bool
         switch period {
-        case .year(let y): inPeriod = { $0.year == y }
+        case .year(let y):
+            window = nil
+            inPeriod = { $0.year == y }
         case .last12:
-            let end = store.months.last ?? Month(date: .now)
-            let start = end.adding(-11)
-            inPeriod = { $0 >= start && $0 <= end }
+            let w = ReportPeriod.ttmWindow(in: store)
+            window = w
+            inPeriod = { $0 >= w.start && $0 <= w.end }
         }
-        self.init(store: store, period: period, title: period.title, inPeriod: inPeriod)
+        self.init(store: store, period: period, title: period.title, ttmWindow: window, inPeriod: inPeriod)
     }
 
-    /// Income and money invested, month by month, by the same definitions as the totals.
-    @MainActor static func run(of months: [Month], in store: BudgetStore) -> [(income: Double, invested: Double)] {
+    /// Income, earned pay, and money invested, month by month, by the same definitions as the totals.
+    @MainActor static func run(of months: [Month], in store: BudgetStore) -> [(income: Double, earned: Double, invested: Double)] {
         let place = Dictionary(uniqueKeysWithValues: months.enumerated().map { ($1, $0) })
-        var run = Array(repeating: (income: 0.0, invested: 0.0), count: months.count)
+        var run = Array(repeating: (income: 0.0, earned: 0.0, invested: 0.0), count: months.count)
         for t in store.transactions {
             guard let i = place[t.month] else { continue }
             switch t.lane {
-            case .everyday: if t.isIncome || t.isUnsortedDeposit { run[i].income -= t.amount }
+            case .everyday:
+                if t.isIncome { run[i].income -= t.amount; run[i].earned -= t.amount }
+                else if t.isUnsortedDeposit { run[i].income -= t.amount }
             case .investments:
                 if t.amount > 0 { if !isLoanInterest(t) { run[i].invested += t.amount } } else if t.category == .investmentIncome { run[i].income -= t.amount }
             case .taxes, .transfers: break
@@ -101,18 +136,68 @@ struct CashFlowData {
         return run
     }
 
-    /// The same sums for a single month.
-    @MainActor init(store: BudgetStore, month: Month) {
-        self.init(store: store, period: .year(month.year), title: month.title, inPeriod: { $0 == month })
+    /// Rolling 12-month trailing earned pay vs. everyday spending over time (O(N) single pass + O(M) window).
+    /// Excludes all investment gains, losses, sales, and payouts.
+    @MainActor static func rollingTTM(in store: BudgetStore, includingCurrentMonth: Bool = false) -> [RollingTTMPoint] {
+        store.cached("rolling-ttm|\(includingCurrentMonth ? 1 : 0)") {
+            guard let first = store.months.first, let latest = store.months.last else { return [] }
+            let now = Month(date: .now)
+            let end = (!includingCurrentMonth && latest == now && store.months.contains { $0 < now }) ? now.adding(-1) : latest
+            guard first <= end else { return [] }
+
+            var byMonth: [Month: (pay: Double, spending: Double, taxes: Double)] = [:]
+            for t in store.transactions where t.month <= end {
+                var m = byMonth[t.month] ?? (0, 0, 0)
+                switch t.lane {
+                case .everyday:
+                    if t.isIncome { m.pay -= t.amount }
+                    else if !t.isUnsortedDeposit { m.spending += t.amount }
+                case .taxes:
+                    m.taxes += t.amount
+                case .investments, .transfers:
+                    break
+                }
+                byMonth[t.month] = m
+            }
+
+            var span: [Month] = []
+            var cursor = first
+            while cursor <= end { span.append(cursor); cursor = cursor.adding(1) }
+            guard span.count >= 12 else { return [] }
+
+            var paySum = 0.0, spendSum = 0.0, taxSum = 0.0
+            var out: [RollingTTMPoint] = []
+            out.reserveCapacity(span.count - 11)
+            for i in span.indices {
+                let add = byMonth[span[i]] ?? (0, 0, 0)
+                paySum += add.pay; spendSum += add.spending; taxSum += add.taxes
+                if i >= 12 {
+                    let drop = byMonth[span[i - 12]] ?? (0, 0, 0)
+                    paySum -= drop.pay; spendSum -= drop.spending; taxSum -= drop.taxes
+                }
+                if i >= 11 {
+                    out.append(RollingTTMPoint(month: span[i], pay: paySum, spending: spendSum, taxes: taxSum))
+                }
+            }
+            return out
+        }
     }
 
-    @MainActor private init(store: BudgetStore, period: ReportPeriod, title: String, inPeriod: (Month) -> Bool) {
+    /// The same sums for a single month.
+    @MainActor init(store: BudgetStore, month: Month) {
+        self.init(store: store, period: .year(month.year), title: month.title, ttmWindow: nil, inPeriod: { $0 == month })
+    }
+
+    @MainActor private init(store: BudgetStore, period: ReportPeriod, title: String, ttmWindow: ReportPeriod.TTMWindow?, inPeriod: (Month) -> Bool) {
         self.period = period
         self.title = title
+        self.ttmWindow = ttmWindow
         let txns = store.transactions.filter { inPeriod($0.month) }
         months = Array(Set(txns.map(\.month))).sorted()
+        let monthSet = Set(months)
+        let storyIDs = Set(store.stories.flatMap(\.entryIDs))
 
-        var optional = 0.0
+        var optional = 0.0, storySpend = 0.0, optionalNonStory = 0.0
         var interest = 0.0
         var income = 0.0, spending = 0.0, uncovered = 0.0, taxes = 0.0, invIn = 0.0, invOut = 0.0, hidden = 0.0, unsortedIn = 0.0
         var perMonth: [Month: [Double]] = [:]
@@ -133,16 +218,30 @@ struct CashFlowData {
                     unsortedIn -= t.amount; row[0] -= t.amount
                 } else {
                     spending += t.amount; row[1] -= t.amount
-                    if store.isOptional(t) { optional += t.amount }
+                    let inStory = storyIDs.contains(t.id)
+                    let isOpt = store.isOptional(t)
+                    if isOpt { optional += t.amount }
+                    if inStory { storySpend += t.amount }
+                    else if isOpt { optionalNonStory += t.amount }
                     if t.category == .uncoveredCards { uncovered += t.amount }
                 }
             }
             perMonth[t.month] = row
         }
         optionalSpending = max(0, optional)
+        storySpending = max(0, storySpend)
+        optionalNonStorySpending = max(0, optionalNonStory)
         loanInterest = interest
         self.income = income; self.spending = spending; uncoveredCards = uncovered; self.taxes = taxes
         investmentIn = invIn; investmentOut = invOut; transfersHidden = hidden; self.unsortedIn = unsortedIn
+
+        var missCount = 0, missAccounts = 0
+        for gap in store.missingStatements {
+            let n = gap.months.filter { monthSet.contains($0) }.count
+            if n > 0 { missCount += n; missAccounts += 1 }
+        }
+        missingStatementCount = missCount
+        missingAccountCount = missAccounts
         var bars: [MonthBar] = []
         for m in months {
             let row = perMonth[m] ?? [0, 0, 0, 0, 0]
@@ -433,51 +532,201 @@ private struct StatementCard: View {
     }
 }
 
-// MARK: - Month by month
+// MARK: - Month by month & Rolling TTM
 
 private struct MonthlyFlowCard: View {
     private var store: BudgetStore { .shared }
     let data: CashFlowData
     let interactive: Bool
+    @State private var mode: ChartMode?
     @State private var hovered: Month?
 
+    private enum ChartMode: String, CaseIterable, Identifiable {
+        case ttm = "TTM Trend"
+        case everyday = "Everyday"
+        case all = "All Flows"
+        var id: String { rawValue }
+    }
+
+    private struct TTMSeriesPoint: Identifiable {
+        var id: String { "\(month.key)-\(series)" }
+        let month: Month
+        let series: String
+        let amount: Double
+    }
+
+    private var rollingPoints: [CashFlowData.RollingTTMPoint] {
+        CashFlowData.rollingTTM(in: store, includingCurrentMonth: store.ttmIncludeCurrentMonth)
+    }
+
+    private var activeMode: ChartMode {
+        if let mode { return mode }
+        return rollingPoints.count >= 2 ? .ttm : .everyday
+    }
+
     var body: some View {
+        let ttm = rollingPoints
+        let availableModes: [ChartMode] = ttm.count >= 2 ? ChartMode.allCases : [.everyday, .all]
+        let shownMode = availableModes.contains(activeMode) ? activeMode : .everyday
+        let includeTaxes = store.payOnlyIncludesTaxes
+
         Card {
             VStack(alignment: .leading, spacing: 14) {
-                SectionHeader(title: "Month by Month", subtitle: "Money in above the line, money out below")
-                Chart {
-                    ForEach(data.bars) { bar in
-                        BarMark(x: .value("Month", bar.month.firstDay, unit: .month),
-                                y: .value("Amount", bar.amount), width: .ratio(0.62))
-                            .foregroundStyle(by: .value("Lane", bar.lane))
-                            .opacity(hovered == nil || hovered == bar.month ? 1 : 0.55)
+                HStack(alignment: .top, spacing: 12) {
+                    SectionHeader(title: headerTitle(shownMode), subtitle: headerSubtitle(shownMode, includeTaxes: includeTaxes))
+                    Spacer(minLength: 8)
+                    Picker("View", selection: Binding(get: { shownMode }, set: { mode = $0; hovered = nil })) {
+                        ForEach(availableModes) { Text($0.rawValue).tag($0) }
                     }
-                    RuleMark(y: .value("Zero", 0)).foregroundStyle(Color.primary.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1))
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
                 }
-                .chartForegroundStyleScale(domain: CashFlowData.laneOrder, range: CashFlowData.laneColors)
-                .chartLegend(position: .bottom, alignment: .leading, spacing: 12)
-                .chartXAxis {
-                    AxisMarks(values: .stride(by: .month)) { _ in
-                        AxisValueLabel(format: .dateTime.month(.narrow), centered: true)
-                    }
+
+                switch shownMode {
+                case .ttm:
+                    ttmChart(Array(ttm.suffix(36)), includeTaxes: includeTaxes)
+                case .everyday:
+                    barChart(everydayBars(includeTaxes: includeTaxes),
+                             domain: includeTaxes ? ["Salary & income", "Lived on", "Income taxes"] : ["Salary & income", "Lived on"],
+                             colors: includeTaxes ? [Category.income.color, Theme.spent, Category.taxes.color] : [Category.income.color, Theme.spent])
+                case .all:
+                    barChart(data.bars, domain: CashFlowData.laneOrder, colors: CashFlowData.laneColors)
                 }
-                .chartYAxis {
-                    AxisMarks(position: .leading, values: .automatic(desiredCount: 5)) { value in
-                        AxisGridLine()
-                        AxisValueLabel {
-                            if let v = value.as(Double.self) { Text(compact(v)) }
-                        }
-                    }
-                }
-                .chartOverlay { proxy in
-                    if interactive {
-                        Color.clear.monthPointer(proxy, hover: { hovered = $0 }) { store.showSpending(in: $0) }
-                    }
-                }
-                .frame(height: 260)
-                .help(interactive ? "Click a month to see what was spent in it" : "")
             }
         }
+    }
+
+    private func headerTitle(_ mode: ChartMode) -> String {
+        switch mode {
+        case .ttm: "Trailing 12 Months"
+        case .everyday: "Pay vs. Spending"
+        case .all: "Month by Month"
+        }
+    }
+
+    private func headerSubtitle(_ mode: ChartMode, includeTaxes: Bool) -> String {
+        switch mode {
+        case .ttm:
+            return includeTaxes
+                ? "Rolling 12-month earned pay vs. spending + tax bills, excluding investments"
+                : "Rolling 12-month earned pay vs. spending, excluding investments"
+        case .everyday:
+            return "Earned pay above the line, living expenses below (investments excluded)"
+        case .all:
+            return "Money in above the line, money out below"
+        }
+    }
+
+    private func everydayBars(includeTaxes: Bool) -> [CashFlowData.MonthBar] {
+        let allowed: Set<String> = includeTaxes ? ["Salary & income", "Lived on", "Income taxes"] : ["Salary & income", "Lived on"]
+        return data.bars.filter { allowed.contains($0.lane) }
+    }
+
+    @ViewBuilder
+    private func ttmChart(_ points: [CashFlowData.RollingTTMPoint], includeTaxes: Bool) -> some View {
+        let spendLabel = includeTaxes ? "Spending + taxes (TTM)" : "Spending (TTM)"
+        let payLabel = "Earned pay (TTM)"
+        let series: [TTMSeriesPoint] = points.flatMap { p in
+            [
+                TTMSeriesPoint(month: p.month, series: payLabel, amount: p.pay),
+                TTMSeriesPoint(month: p.month, series: spendLabel, amount: p.spending + (includeTaxes ? p.taxes : 0)),
+            ]
+        }
+        let focused = hovered.flatMap { m in points.first { $0.month == m } } ?? points.last
+        if let focused {
+            let gap = focused.gap(includingTaxes: includeTaxes)
+            let spent = focused.spending + (includeTaxes ? focused.taxes : 0)
+            HStack(spacing: 10) {
+                Text("12 mo ending \(focused.month.shortName) \(String(focused.month.year))")
+                    .font(Theme.mono(10.5, .semibold)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text("Pay \(Money.format(focused.pay, cents: false))").font(.caption.weight(.medium)).foregroundStyle(Category.income.color).monospacedDigit()
+                Text("·").foregroundStyle(.tertiary)
+                Text("Spent \(Money.format(spent, cents: false))").font(.caption.weight(.medium)).foregroundStyle(Theme.spent).monospacedDigit()
+                Text("·").foregroundStyle(.tertiary)
+                Text((gap >= 0 ? "+" : "−") + Money.format(abs(gap), cents: false))
+                    .font(.caption.weight(.bold)).monospacedDigit()
+                    .foregroundStyle(gap >= 0 ? Theme.good : Theme.spent)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04), in: .rect(cornerRadius: 8, style: .continuous))
+        }
+        Chart {
+            ForEach(series) { pt in
+                LineMark(x: .value("Month", pt.month.firstDay, unit: .month),
+                         y: .value("Amount", pt.amount))
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            }
+            if let hovered, let pt = points.first(where: { $0.month == hovered }) {
+                RuleMark(x: .value("Month", pt.month.firstDay, unit: .month))
+                    .foregroundStyle(Color.primary.opacity(0.25))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                PointMark(x: .value("Month", pt.month.firstDay, unit: .month), y: .value("Amount", pt.pay))
+                    .foregroundStyle(Category.income.color).symbolSize(36)
+                PointMark(x: .value("Month", pt.month.firstDay, unit: .month), y: .value("Amount", pt.spending + (includeTaxes ? pt.taxes : 0)))
+                    .foregroundStyle(Theme.spent).symbolSize(36)
+            }
+        }
+        .chartForegroundStyleScale(domain: [payLabel, spendLabel], range: [Category.income.color, Theme.spent])
+        .chartLegend(position: .bottom, alignment: .leading, spacing: 14)
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: min(points.count, 7))) { _ in
+                AxisValueLabel(format: .dateTime.month(.abbreviated).year(.twoDigits), centered: true)
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                AxisGridLine()
+                AxisValueLabel {
+                    if let v = value.as(Double.self) { Text(compact(v)) }
+                }
+            }
+        }
+        .chartOverlay { proxy in
+            if interactive {
+                Color.clear.monthPointer(proxy, hover: { hovered = $0 }) { store.showSpending(in: $0) }
+            }
+        }
+        .frame(height: 240)
+        .help(interactive ? "Hover any month to inspect that 12-month trailing total; click to open that month" : "")
+    }
+
+    private func barChart(_ bars: [CashFlowData.MonthBar], domain: [String], colors: [Color]) -> some View {
+        Chart {
+            ForEach(bars) { bar in
+                BarMark(x: .value("Month", bar.month.firstDay, unit: .month),
+                        y: .value("Amount", bar.amount), width: .ratio(0.62))
+                    .foregroundStyle(by: .value("Lane", bar.lane))
+                    .opacity(hovered == nil || hovered == bar.month ? 1 : 0.55)
+            }
+            RuleMark(y: .value("Zero", 0)).foregroundStyle(Color.primary.opacity(0.35)).lineStyle(StrokeStyle(lineWidth: 1))
+        }
+        .chartForegroundStyleScale(domain: domain, range: colors)
+        .chartLegend(position: .bottom, alignment: .leading, spacing: 12)
+        .chartXAxis {
+            AxisMarks(values: .stride(by: .month)) { _ in
+                AxisValueLabel(format: .dateTime.month(.narrow), centered: true)
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 5)) { value in
+                AxisGridLine()
+                AxisValueLabel {
+                    if let v = value.as(Double.self) { Text(compact(v)) }
+                }
+            }
+        }
+        .chartOverlay { proxy in
+            if interactive {
+                Color.clear.monthPointer(proxy, hover: { hovered = $0 }) { store.showSpending(in: $0) }
+            }
+        }
+        .frame(height: 260)
+        .help(interactive ? "Click a month to see what was spent in it" : "")
     }
 
     private func compact(_ v: Double) -> String {

@@ -33,10 +33,15 @@ struct OverviewView: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// The stretch on screen, summed: a month, or a year.
+    /// The stretch on screen, summed: a month, the last 12 months, or a calendar year.
     private var flowData: CashFlowData? {
         // Kept until the data changes: this page redraws on every hover, and the sums read every transaction.
-        if store.overviewShowsYear { return currentPeriod.map { period in store.cached("flow|\(period.id)") { CashFlowData(store: store, period: period) } } }
+        if store.overviewShowsYear {
+            return currentPeriod.map { period in
+                let ttmFlag = period == .last12 && store.ttmIncludeCurrentMonth ? "|cur" : ""
+                return store.cached("flow|\(period.id)\(ttmFlag)") { CashFlowData(store: store, period: period) }
+            }
+        }
         return currentMonth.map { month in store.cached("flow|\(month.key)") { CashFlowData(store: store, month: month) } }
     }
 
@@ -55,12 +60,13 @@ struct OverviewView: View {
                     // Shown at once when nothing has changed since it was last checked; checked properly
                     // (the figures worked out, the sentences compared) only after the page is up.
                     let _ = store.readsChecked
-                    FlowHero(data: data, written: store.glancedRead("overview-\(period.id)")) { store.stepInto(.flow) }
-                        .task(id: "\(period.id)|\(store.revision)") {
+                    let readKey = "overview-\(period.id)-\(store.overviewIncomeBasis.rawValue)-\(store.payOnlyIncludesTaxes ? 1 : 0)-\(period == .last12 && store.ttmIncludeCurrentMonth ? 1 : 0)"
+                    FlowHero(data: data, written: store.glancedRead(readKey)) { store.stepInto(.flow) }
+                        .task(id: "\(readKey)|\(store.revision)") {
                             try? await Task.sleep(for: .seconds(1))
                             guard !Task.isCancelled else { return }
                             let given = store.overviewFacts(data, period: period)
-                            await store.confirmRead("overview-\(period.id)", basis: given.basis, facts: given.facts)
+                            await store.confirmRead(readKey, basis: given.basis, facts: given.facts)
                         }
                 } else {
                     FlowHero(data: data) { store.stepInto(.flow) }
@@ -72,7 +78,11 @@ struct OverviewView: View {
                 AfterFirstFrame { yearChanges(period) }
             }
             let shownMonth = store.overviewShowsYear ? nil : currentMonth
-            let figures = store.cached("figures|\(data.title)|\(shownMonth?.key ?? "")") { Figures(store: store, data: data, month: shownMonth) }
+            let payOnly = store.overviewIncomeBasis == .payOnly && (data.income > 0.5 || data.fromInvestments <= 0.5)
+            let includeTaxes = store.payOnlyIncludesTaxes
+            let figures = store.cached("figures|\(data.title)|\(data.dateRangeLabel)|\(shownMonth?.key ?? "")|\(payOnly ? 1 : 0)|\(includeTaxes ? 1 : 0)") {
+                Figures(store: store, data: data, month: shownMonth, payOnly: payOnly, includeTaxes: includeTaxes)
+            }
             HStack(alignment: .top, spacing: 16) {
                 SummaryCard(title: "Spending", symbol: "creditcard.fill", color: Theme.spent,
                             figure: Money.format(data.spending, cents: false), note: figures.spendingNote, noteColor: figures.spendingNoteColor,
@@ -80,10 +90,10 @@ struct OverviewView: View {
                     if figures.categories.isEmpty { Text("No spending in this stretch.").font(.caption).foregroundStyle(.secondary) }
                     else { MiniRing(slices: figures.categories) }
                 }
-                SummaryCard(title: "Income", symbol: Category.income.symbol, color: Category.income.color,
-                            figure: Money.format(data.totalIncome, cents: false), note: figures.incomeNote,
+                SummaryCard(title: payOnly ? "Earned Pay" : "Income", symbol: Category.income.symbol, color: Category.income.color,
+                            figure: Money.format(payOnly ? data.income : data.totalIncome, cents: false), note: figures.incomeNote,
                             action: { store.stepInto(.income) }) {
-                    MiniBars(values: figures.income, labels: figures.labels, lit: figures.lit, color: Category.income.color)
+                    MiniBars(values: payOnly ? figures.earned : figures.income, labels: figures.labels, lit: figures.lit, color: Category.income.color)
                 }
                 SummaryCard(title: "Investing", symbol: "arrow.up.forward.circle.fill", color: Theme.goldDeep,
                             figure: Money.format(data.built, cents: false), note: figures.investingNote,
@@ -143,6 +153,7 @@ struct OverviewView: View {
     private struct Figures {
         var labels: [String] = []
         let income: [Double]
+        let earned: [Double]
         let invested: [Double]
         var lit: Int?
         var categories: [(category: Category, total: Double)] = []
@@ -151,7 +162,7 @@ struct OverviewView: View {
         var incomeNote: String?
         var investingNote: String?
 
-        @MainActor init(store: BudgetStore, data: CashFlowData, month: Month?) {
+        @MainActor init(store: BudgetStore, data: CashFlowData, month: Month?, payOnly: Bool, includeTaxes: Bool) {
             // A month sits in the six months that end with it; a year shows its own months.
             let window: [Month]
             if let month {
@@ -163,6 +174,7 @@ struct OverviewView: View {
             }
             let run = CashFlowData.run(of: window, in: store)
             income = run.map(\.income)
+            earned = run.map(\.earned)
             invested = run.map(\.invested)
             labels = window.map { window.count > 6 ? String($0.shortName.prefix(1)) : $0.shortName }
 
@@ -178,9 +190,26 @@ struct OverviewView: View {
                 var totals: [Category: Double] = [:]
                 for m in window { for item in store.categoryTotals(in: m) { totals[item.category, default: 0] += item.total } }
                 categories = totals.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
-                if !window.isEmpty { spendingNote = "About \(Money.format(data.spending / Double(window.count), cents: false)) a month" }
+                if !window.isEmpty {
+                    let perMonth = Money.format(data.spending / Double(window.count), cents: false)
+                    if payOnly, data.income > 0.5 {
+                        let gapPerMonth = data.payGap(includingTaxes: includeTaxes) / Double(window.count)
+                        spendingNote = "\(perMonth)/mo · \(Money.format(abs(gapPerMonth), cents: false)) \(gapPerMonth >= 0 ? "under" : "over") pay"
+                        spendingNoteColor = gapPerMonth >= 0 ? Theme.good : Theme.caution
+                    } else {
+                        spendingNote = "About \(perMonth) a month"
+                    }
+                }
             }
-            if let top = (data.incomeLines.filter { $0.moneyIn > 0.5 }).max(by: { $0.moneyIn < $1.moneyIn }) {
+            if payOnly {
+                if data.income > 0.5, window.count > 1 {
+                    incomeNote = "About \(Money.format(data.income / Double(window.count), cents: false)) a month"
+                } else if let top = (data.incomeLines.filter { $0.moneyIn > 0.5 }).max(by: { $0.moneyIn < $1.moneyIn }) {
+                    incomeNote = data.incomeLines.filter { $0.moneyIn > 0.5 }.count == 1 ? "From \(top.name)" : "Mostly from \(top.name)"
+                } else {
+                    incomeNote = "No earned pay"
+                }
+            } else if let top = (data.incomeLines.filter { $0.moneyIn > 0.5 }).max(by: { $0.moneyIn < $1.moneyIn }) {
                 incomeNote = data.incomeLines.filter { $0.moneyIn > 0.5 }.count == 1 ? "From \(top.name)" : "Mostly from \(top.name)"
             } else if data.fromInvestments > 0.5 {
                 incomeNote = "Paid out by investments"
@@ -256,23 +285,43 @@ struct OverviewView: View {
     private var currentPeriod: ReportPeriod? { store.overviewPeriod.flatMap { periods.contains($0) ? $0 : nil } ?? periods.first }
 
     private var scopePicker: some View {
-        @Bindable var store = store
+        let years = Array(Set(store.months.map(\.year))).sorted()
+        let selectedTab = Binding<Int>(
+            get: {
+                guard store.overviewShowsYear else { return 0 }
+                return currentPeriod == .last12 ? 1 : 2
+            },
+            set: { new in
+                switch new {
+                case 0:
+                    store.overviewShowsYear = false
+                case 1:
+                    store.overviewShowsYear = true
+                    store.overviewPeriod = .last12
+                default:
+                    store.overviewShowsYear = true
+                    if case .year = store.overviewPeriod { break }
+                    store.overviewPeriod = years.last.map(ReportPeriod.year) ?? periods.first
+                }
+            }
+        )
         return HStack(spacing: 12) {
-            Picker("Show", selection: $store.overviewShowsYear) {
-                Text("Month").tag(false)
-                Text("Year").tag(true)
+            Picker("Show", selection: selectedTab) {
+                Text("Month").tag(0)
+                Text("Last 12 Months").tag(1)
+                Text("Year").tag(2)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
             .controlSize(.large)
             if store.overviewShowsYear, let current = currentPeriod {
-                if periods.count > 1 {
-                    Picker("Period", selection: Binding(get: { current }, set: { store.overviewPeriod = $0 })) {
-                        ForEach(periods) { Text($0.title).tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
+                if case .year(let y) = current, years.count > 1 {
+                    StretchStepper(title: String(y),
+                                   older: years.last { $0 < y }.map { earlier in { store.overviewPeriod = .year(earlier) } },
+                                   newer: years.first { $0 > y }.map { later in { store.overviewPeriod = .year(later) } })
+                } else if case .year(let y) = current {
+                    Text(String(y)).font(.headline).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if store.overviewDetail == .spending {
