@@ -84,9 +84,9 @@ extension BudgetStore {
     /// asked for it, one that belongs to an account already here is added without asking (it can be
     /// undone); one for an account that isn't here always waits, and so does one that needs attention.
     private func foundInDownloads(_ found: [URL]) {
-        guard Self.addsDownloadsAutomatically else { downloadCandidates = Array(found.prefix(5)); describeDownloads(); return }
+        guard Self.addsDownloadsAutomatically else { downloadCandidates = Array(found.prefix(Self.downloadsHeld)); describeDownloads(); return }
         let fresh = found.filter { !autoAttempted.contains($0) }
-        downloadCandidates = Array(found.filter { autoAttempted.contains($0) }.prefix(5))
+        downloadCandidates = Array(found.filter { autoAttempted.contains($0) }.prefix(Self.downloadsHeld))
         describeDownloads()
         guard !fresh.isEmpty, !isImporting else { return }
         autoAttempted.formUnion(fresh)
@@ -107,10 +107,14 @@ extension BudgetStore {
                 let existing = existingAccount(for: statement.signature, name: statement.suggestedName)
                 downloadPreviews[url] = DownloadPreview(
                     account: existing.flatMap { id in accounts.first { $0.id == id }?.name } ?? statement.suggestedName, isNew: existing == nil,
-                    lines: statement.rows.count, firstDate: statement.rows.map(\.date).min(), lastDate: statement.rows.map(\.date).max())
+                    lines: statement.rows.count, accountID: existing,
+                    firstDate: statement.rows.map(\.date).min(), lastDate: statement.rows.map(\.date).max())
             }
         }
     }
+
+    /// Enough for a month of statements from every account, so the check-in can tick each one off.
+    static let downloadsHeld = 20
 
     static var addsDownloadsAutomatically: Bool {
         get { UserDefaults.standard.object(forKey: "addsDownloadsAutomatically") as? Bool ?? false }

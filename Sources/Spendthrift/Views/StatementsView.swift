@@ -81,6 +81,7 @@ struct StatementsView: View {
                     Text("Every statement exactly as it came from the bank. Choose an account to browse them.")
                         .font(.title3).foregroundStyle(.secondary)
                 }
+                StatementsDueCard()
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16, alignment: .top)], alignment: .leading, spacing: 16) {
                     ForEach(accounts) { a in
                         AccountTile(name: store.accountLabel(a.id), files: files(of: .account(a.id)),

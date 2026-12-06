@@ -647,9 +647,15 @@ struct DownloadsBanner: View {
                     Text("Nothing here is added until you say so. “Don't Add” leaves the file where it is and stops asking about it.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    ForEach(store.downloadCandidates, id: \.self) { url in
+                    let shown = Array(store.downloadCandidates.prefix(5))
+                    ForEach(shown, id: \.self) { url in
                         DownloadRow(url: url, prominent: store.downloadCandidates.count == 1)
-                        if url != store.downloadCandidates.last { Divider() }
+                        if url != shown.last { Divider() }
+                    }
+                    if store.downloadCandidates.count > shown.count {
+                        let more = store.downloadCandidates.count - shown.count
+                        Text("And \(more) more. Add All adds \(more == 1 ? "it" : "them") too.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }

@@ -155,6 +155,17 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { store.showsStory }, set: { store.showsStory = $0 })) {
             StoryView().tint(Theme.accent)
         }
+        .sheet(isPresented: Binding(get: { store.showsCheckIn }, set: { store.showsCheckIn = $0 })) {
+            CheckInSheet().tint(Theme.accent)
+        }
+        // Once a month, when the banks have posted most statements: the check-in opens by itself.
+        .task {
+            try? await Task.sleep(for: .seconds(3))
+            store.offerCheckInIfDue()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            store.offerCheckInIfDue()
+        }
         .alert("First, an OpenRouter key", isPresented: Binding(get: { store.needsKey }, set: { store.needsKey = $0 })) {
             Button("Open Settings") { store.needsKey = false; openSettings() }
             Button("Not Now", role: .cancel) { store.needsKey = false }
@@ -239,7 +250,10 @@ struct SidebarView: View {
             // What everything above was worked out from: the place to check something, not to learn something.
             Section("The Record") {
                 SidebarRow(item: .transactions, title: "Transactions", symbol: "list.bullet.rectangle.portrait.fill", current: current)
-                SidebarRow(item: .statements, title: "Statements", symbol: "doc.text.magnifyingglass", current: current, count: store.sourceFiles.count, quiet: true)
+                // Statements ready to download ask for attention; otherwise the count is only how many are kept.
+                let ready = store.statementsReadyCount
+                SidebarRow(item: .statements, title: "Statements", symbol: "doc.text.magnifyingglass", current: current,
+                           count: ready > 0 ? ready : store.sourceFiles.count, quiet: ready == 0)
             }
             Section("Fine-Tune") {
                 // Only there when there is something to look at.

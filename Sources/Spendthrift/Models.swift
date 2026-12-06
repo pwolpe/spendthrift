@@ -318,6 +318,8 @@ struct Account: Codable, Identifiable, Hashable {
     var productByHand: Bool?
     /// How many statements this account had when the app last looked, so it looks again only when more arrive.
     var productLooked: Int?
+    /// The bank's page where this account's statements are downloaded, as the person gave it.
+    var statementsLink: String?
 
     init(name: String, signature: String) { self.name = name; self.signature = signature }
 
@@ -334,6 +336,7 @@ struct Account: Codable, Identifiable, Hashable {
         product = try? c.decodeIfPresent(String.self, forKey: .product)
         productByHand = try? c.decodeIfPresent(Bool.self, forKey: .productByHand)
         productLooked = try? c.decodeIfPresent(Int.self, forKey: .productLooked)
+        statementsLink = try? c.decodeIfPresent(String.self, forKey: .statementsLink)
     }
 }
 
@@ -528,6 +531,8 @@ struct DownloadPreview: Equatable {
     var account: String
     var isNew: Bool
     var lines: Int
+    /// The account already here it would join.
+    var accountID: UUID? = nil
     var firstDate: String?
     var lastDate: String?
 

@@ -73,6 +73,8 @@ final class BudgetStore {
     var placeSpan = PlacesView.Span.all
     /// True while the story of how the app came to be is open.
     var showsStory = false
+    /// The monthly check-in: the statements ready to download, one bank at a time.
+    var showsCheckIn = false
     /// Non-nil while a charge's original statement is open over the window.
     var originalPeek: OriginalPeek?
     /// Which file the Statements page shows, and the charge to point at in it.

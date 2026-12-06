@@ -418,6 +418,7 @@ enum DebugHooks {
                 print("STORYNAME \(story.name) | \(story.start) to \(story.end) | \(story.entryIDs.count) charges")
             }
             await snap("36-statements", outDir) { StatementsView(scrolls: false) }
+            await snap("36-check-in", outDir, width: 600) { CheckInSheet() }
             if let month = store.lastFullMonth {
                 for (i, kind) in PremiereCard.Kind.available(in: store, month: month).enumerated() {
                     await snap("40-recap-\(i + 1)", outDir, width: 900) { PremiereCard(kind: kind, month: month).padding(.vertical, 40) }

@@ -127,6 +127,7 @@ enum SelfTest {
         benchRules()
         changeAndBudgetRules()
         reviewRules()
+        scheduleRules()
         // Who a line belongs to.
         check("a known name needs its whole name", KnownMerchants.match("PARAMOUNT+ 888-274-5343 CA", generic: false)?.name == "Paramount+"
               && KnownMerchants.match("PARAMOUNT HOTEL NEW YORK NY", generic: false) == nil)
@@ -235,6 +236,45 @@ enum SelfTest {
     }
 
     // MARK: Reading what a bank hands over
+
+    /// When each account's next statement is ready to download.
+    private static func scheduleRules() {
+        let day = { (s: String) in DateParsing.parse(s, format: "yyyy-MM-dd")! }
+        let a = UUID(), b = UUID(), c = UUID(), q = UUID()
+        func pdf(_ id: UUID, end: String, printed: Bool = true, ext: String = "pdf") -> SourceFile {
+            SourceFile(id: UUID().uuidString, name: "x.\(ext)", ext: ext, accountID: id, added: .now, rows: 1,
+                       firstDate: nil, lastDate: end, periodEnd: printed ? end : "")
+        }
+        let files = [pdf(a, end: "2026-09-25"), pdf(a, end: "2026-10-24"), pdf(a, end: "2026-11-25"), pdf(a, end: "2026-11-25"),
+                     pdf(b, end: "2026-10-31"), pdf(b, end: "2026-11-30"),
+                     pdf(c, end: "2026-11-03", printed: false), pdf(c, end: "2026-12-20", ext: "csv"),
+                     pdf(q, end: "2026-05-10")]
+        let accounts = [(id: a, name: "A"), (id: b, name: "B"), (id: c, name: "C"), (id: q, name: "Q")]
+        let closings = StatementSchedule.closings(files)
+        func due(_ today: String, downloads: Set<UUID> = []) -> [UUID: StatementSchedule.Due] {
+            Dictionary(uniqueKeysWithValues: StatementSchedule.due(accounts: accounts, closings: closings, inDownloads: downloads, today: day(today)).map { ($0.accountID, $0) })
+        }
+        let early = due("2026-12-06"), late = due("2026-12-28"), waiting = due("2026-12-28", downloads: [a])
+        check("schedule: the next close is on the account's usual day, and is ready a couple of days later",
+              early[a]?.state == .notYet && early[a]?.upcoming == day("2026-12-25") && early[a]?.readyOn == day("2026-12-27")
+              && late[a]?.state == .ready && late[a]?.missing == [day("2026-12-25")] && late[a]?.upcoming == day("2027-01-25")
+              && waiting[a]?.state == .inDownloads)
+        check("schedule: an account that closes on the last day keeps doing so, even in February",
+              early[b]?.upcoming == day("2026-12-31") && StatementSchedule.nextClose(after: day("2027-01-31"), day: 31) == day("2027-02-28"))
+        check("schedule: with no printed period, the last charge stands in and the days are marked as estimates; a CSV is not a statement",
+              early[c]?.estimated == true && early[c]?.state == .ready && early[c]?.missing == [day("2026-12-03")] && early[a]?.estimated == false)
+        check("schedule: an account months behind is left quiet, not asked for",
+              early[q]?.state == .quiet && StatementSchedule.due(accounts: accounts, closings: closings, inDownloads: [], today: day("2026-12-06")).last?.accountID == q)
+        let list = StatementSchedule.due(accounts: accounts, closings: closings, inDownloads: [], today: day("2026-12-28"))
+        check("schedule: the check-in opens once most accounts are ready, and not again until another statement is",
+              StatementSchedule.shouldOffer(list, lastOffered: nil) && !StatementSchedule.shouldOffer(list, lastOffered: day("2027-01-01"))
+              && !StatementSchedule.shouldOffer(StatementSchedule.due(accounts: accounts, closings: closings, inDownloads: [], today: day("2026-12-06")), lastOffered: nil))
+        check("schedule: a bank link is a web address and nothing else",
+              BudgetStore.webAddress("chase.com/statements")?.absoluteString == "https://chase.com/statements"
+              && BudgetStore.webAddress("http://bank.example.com")?.scheme == "http"
+              && BudgetStore.webAddress("javascript:alert(1)") == nil && BudgetStore.webAddress("file:///etc/passwd") == nil
+              && BudgetStore.webAddress("not a link") == nil && BudgetStore.webAddress("") == nil)
+    }
 
     private static func csv(_ s: String) -> CSVTable? { try? CSVTable(data: Data(s.utf8)) }
     private static func readDay(_ s: String, _ format: String) -> String? { DateParsing.parse(s, format: format).map { DateParsing.iso.string(from: $0) } }

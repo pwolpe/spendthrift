@@ -398,13 +398,14 @@ struct OverviewView: View {
 
     /// Everything that can ask for attention above the figures, most pressing first.
     private enum Notice: String, CaseIterable, Identifiable {
-        case cloud, downloads, missing, card, since, review, tidy, memory
+        case cloud, downloads, due, missing, card, since, review, tidy, memory
         var id: String { rawValue }
         /// For the "and two more" line.
         var name: String {
             switch self {
             case .cloud: "the AI has paused"
             case .downloads: "new statements in Downloads"
+            case .due: "statements ready to download"
             case .missing: "missing statements"
             case .card: "a card"
             case .since: "what arrived since you last looked"
@@ -419,6 +420,7 @@ struct OverviewView: View {
         switch notice {
         case .cloud: CloudStatus.shared.stopped != nil && CloudStatus.shared.hasKey
         case .downloads: !store.downloadCandidates.isEmpty
+        case .due: !store.isImporting && store.statementsDue.contains(where: \.isWaiting)
         case .missing: !store.missingStatements.isEmpty && !store.isImporting
         // (These two are worked out after the page is up.)
         case .card: Boot.shared.drawn && store.overviewAsOf == nil && store.hasCards && (!store.creditArrivals().isEmpty || store.cardNudge() != nil)
@@ -433,6 +435,7 @@ struct OverviewView: View {
         switch notice {
         case .cloud: CloudTroubleBanner()
         case .downloads: DownloadsBanner()
+        case .due: StatementsDueBanner()
         case .missing: missingBanner
         case .card: CardNotice()
         case .since: SinceCard()
