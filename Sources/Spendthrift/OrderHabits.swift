@@ -93,16 +93,24 @@ enum OrderHabits {
     static func onThisDay(_ list: [Bought], today: Date, within window: Int = 3, atLeast cents: Int = 1500) -> (thing: Bought, yearsAgo: Int, exact: Bool)? {
         let year = calendar.component(.year, from: today), start = calendar.startOfDay(for: today)
         var best: (thing: Bought, yearsAgo: Int, exact: Bool)?
+        func weight(_ m: (thing: Bought, yearsAgo: Int, exact: Bool)) -> Int { m.thing.cents * (m.exact ? 3 : 1) }
         for thing in list where !thing.digital && thing.cents >= cents {
             let then = calendar.component(.year, from: thing.date)
-            guard then < year else { continue }
-            var parts = calendar.dateComponents([.month, .day], from: thing.date)
-            parts.year = year
-            guard let moved = calendar.date(from: parts), let apart = calendar.dateComponents([.day], from: start, to: moved).day,
-                  abs(apart) <= window else { continue }
-            let found = (thing: thing, yearsAgo: year - then, exact: apart == 0)
+            let md = calendar.dateComponents([.month, .day], from: thing.date)
+            var matched: (yearsAgo: Int, exact: Bool)?
+            for candidateYear in [year - 1, year, year + 1] where candidateYear > then {
+                var parts = DateComponents(year: candidateYear, month: md.month, day: md.day)
+                let rolled = !parts.isValidDate(in: calendar)
+                if rolled, md.month == 2, md.day == 29 { parts.day = 28 }
+                guard let moved = calendar.date(from: parts),
+                      let apart = calendar.dateComponents([.day], from: start, to: moved).day,
+                      abs(apart) <= window else { continue }
+                matched = (candidateYear - then, !rolled && apart == 0)
+                break
+            }
+            guard let matched else { continue }
+            let found = (thing: thing, yearsAgo: matched.yearsAgo, exact: matched.exact)
             // The very day counts for a lot, but not for everything: a camera three days off beats dusters today.
-            func weight(_ m: (thing: Bought, yearsAgo: Int, exact: Bool)) -> Int { m.thing.cents * (m.exact ? 3 : 1) }
             if let held = best, (weight(held), held.thing.id) >= (weight(found), thing.id) { continue }
             best = found
         }
@@ -115,16 +123,25 @@ enum OrderHabits {
         var seen: Set<String> = []
         return list.filter { !$0.digital && $0.asin != nil && $0.cents > 0 }
             .sorted { ($0.cents, $0.id) > ($1.cents, $1.id) }
-            .filter { seen.insert($0.asin!).inserted && seen.insert("name:" + $0.name).inserted }
+            .filter { item in
+                let asin = item.asin!, nameKey = "name:" + item.name
+                guard !seen.contains(asin), !seen.contains(nameKey) else { return false }
+                seen.insert(asin); seen.insert(nameKey)
+                return true
+            }
             .prefix(count).map { $0 }
     }
+
+    private static let spellOutFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .spellOut
+        return f
+    }()
 
     /// "Fourteen years ago", "A year ago".
     static func yearsAgo(_ years: Int) -> String {
         if years == 1 { return "A year ago" }
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .spellOut
-        let word = formatter.string(from: NSNumber(value: years)) ?? "\(years)"
+        let word = spellOutFormatter.string(from: NSNumber(value: years)) ?? "\(years)"
         return word.prefix(1).uppercased() + word.dropFirst() + " years ago"
     }
 }

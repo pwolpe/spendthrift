@@ -150,6 +150,7 @@ struct CardPattern: View {
     var body: some View {
         Canvas { context, size in
             let w = size.width, h = size.height, ink = look.line
+            guard w > 1, h > 1 else { return }
             switch look.pattern {
             case .plain:
                 break
@@ -224,36 +225,43 @@ struct CardPattern: View {
                 let outer = CGRect(x: w * 0.04, y: w * 0.04, width: w - w * 0.08, height: h - w * 0.08)
                 context.stroke(Path(roundedRect: outer, cornerRadius: w * 0.032), with: .color(ink.opacity(0.55)), lineWidth: 0.9)
                 let beads = outer.insetBy(dx: w * 0.014, dy: w * 0.014), bead = w * 0.009
-                var bx = beads.minX + bead
-                while bx < beads.maxX - bead {
-                    for byEdge in [beads.minY, beads.maxY] { context.fill(Path(ellipseIn: CGRect(x: bx - bead / 2, y: byEdge - bead / 2, width: bead, height: bead)), with: .color(ink.opacity(0.35))) }
-                    bx += bead * 1.9
-                }
-                var bEdge = beads.minY + bead * 1.9
-                while bEdge < beads.maxY - bead {
-                    for bxEdge in [beads.minX, beads.maxX] { context.fill(Path(ellipseIn: CGRect(x: bxEdge - bead / 2, y: bEdge - bead / 2, width: bead, height: bead)), with: .color(ink.opacity(0.35))) }
-                    bEdge += bead * 1.9
+                if bead > 0.1 {
+                    var beadPath = Path()
+                    var bx = beads.minX + bead
+                    while bx < beads.maxX - bead {
+                        for byEdge in [beads.minY, beads.maxY] { beadPath.addEllipse(in: CGRect(x: bx - bead / 2, y: byEdge - bead / 2, width: bead, height: bead)) }
+                        bx += bead * 1.9
+                    }
+                    var bEdge = beads.minY + bead * 1.9
+                    while bEdge < beads.maxY - bead {
+                        for bxEdge in [beads.minX, beads.maxX] { beadPath.addEllipse(in: CGRect(x: bxEdge - bead / 2, y: bEdge - bead / 2, width: bead, height: bead)) }
+                        bEdge += bead * 1.9
+                    }
+                    context.fill(beadPath, with: .color(ink.opacity(0.35)))
                 }
                 let inner = outer.insetBy(dx: w * 0.028, dy: w * 0.028)
                 context.stroke(Path(roundedRect: inner, cornerRadius: w * 0.02), with: .color(ink.opacity(0.3)), lineWidth: 0.6)
-                // Fans in the corners.
+                // Fans in the corners (one clip + one batched path).
+                var fansPath = Path()
                 for corner in [CGPoint(x: inner.minX, y: inner.minY), CGPoint(x: inner.maxX, y: inner.minY), CGPoint(x: inner.minX, y: inner.maxY), CGPoint(x: inner.maxX, y: inner.maxY)] {
                     for i in 1...4 {
                         let r = w * 0.022 * CGFloat(i)
-                        var fan = context
-                        fan.clip(to: Path(inner))
-                        fan.stroke(Path(ellipseIn: CGRect(x: corner.x - r, y: corner.y - r, width: r * 2, height: r * 2)), with: .color(ink.opacity(0.22)), lineWidth: 0.5)
+                        fansPath.addEllipse(in: CGRect(x: corner.x - r, y: corner.y - r, width: r * 2, height: r * 2))
                     }
                 }
+                var clipped = context
+                clipped.clip(to: Path(inner))
+                clipped.stroke(fansPath, with: .color(ink.opacity(0.22)), lineWidth: 0.5)
                 // The medallion: a rosette of fine loops, such as a lathe engraves, around a plain boss.
                 let centre = CGPoint(x: w * 0.5, y: h * 0.52), reach = h * 0.27
+                let loopRect = CGRect(x: 0, y: -reach * 0.2, width: reach, height: reach * 0.4)
+                var rosette = Path()
                 for i in 0..<48 {
                     let angle = CGFloat(i) / 48 * 2 * .pi
-                    var petal = context
-                    petal.translateBy(x: centre.x, y: centre.y)
-                    petal.rotate(by: .radians(angle))
-                    petal.stroke(Path(ellipseIn: CGRect(x: 0, y: -reach * 0.2, width: reach, height: reach * 0.4)), with: .color(ink.opacity(0.2)), lineWidth: 0.45)
+                    let transform = CGAffineTransform(translationX: centre.x, y: centre.y).rotated(by: angle)
+                    rosette.addEllipse(in: loopRect, transform: transform)
                 }
+                context.stroke(rosette, with: .color(ink.opacity(0.2)), lineWidth: 0.45)
                 for (scale, strength) in [(1.04, 0.45), (0.5, 0.35), (0.44, 0.2)] {
                     let r = reach * scale
                     context.stroke(Path(ellipseIn: CGRect(x: centre.x - r, y: centre.y - r, width: r * 2, height: r * 2)), with: .color(ink.opacity(strength)), lineWidth: 0.7)
@@ -281,14 +289,14 @@ struct CardPattern: View {
                     context.stroke(Path(ellipseIn: CGRect(x: w * 0.74 - r, y: h * 0.48 - r, width: r * 2, height: r * 2)), with: .color(ink.opacity(0.24 - Double(i) * 0.025)), lineWidth: 1)
                 }
             case .weave:
+                var grid = Path()
                 var x = -h
                 while x < w {
-                    var a = Path(); a.move(to: CGPoint(x: x, y: 0)); a.addLine(to: CGPoint(x: x + h, y: h))
-                    var b = Path(); b.move(to: CGPoint(x: x + h, y: 0)); b.addLine(to: CGPoint(x: x, y: h))
-                    context.stroke(a, with: .color(ink.opacity(0.07)), lineWidth: 0.6)
-                    context.stroke(b, with: .color(ink.opacity(0.07)), lineWidth: 0.6)
+                    grid.move(to: CGPoint(x: x, y: 0)); grid.addLine(to: CGPoint(x: x + h, y: h))
+                    grid.move(to: CGPoint(x: x + h, y: 0)); grid.addLine(to: CGPoint(x: x, y: h))
                     x += 9
                 }
+                context.stroke(grid, with: .color(ink.opacity(0.07)), lineWidth: 0.6)
             }
         }
         .allowsHitTesting(false)

@@ -78,7 +78,7 @@ enum ChangeEngine {
     static func explain(month: Month, in all: [Transaction], stories: [Story], recurring: [RecurringEngine.Recurring]) -> Explanation? {
         let spending = all.filter(\.countsAsSpending)
         let present = Set(spending.map(\.month))
-        guard present.contains(month), let lastDate = spending.last?.date ?? spending.map(\.date).max() else { return nil }
+        guard present.contains(month), let lastDate = spending.max(by: { $0.date < $1.date })?.date else { return nil }
         // The newest month in the data is only partly there until late in it.
         if month.isInProgress(newestCharge: lastDate) { return nil }
         let reference = (1...3).map { month.adding(-$0) }.filter { present.contains($0) }
@@ -88,10 +88,23 @@ enum ChangeEngine {
         let isStory: (Transaction) -> Bool = { storyOf[$0.id] != nil }
         let usualOf: ([Double]) -> Double = { $0.count >= 3 ? median($0) : $0.reduce(0, +) / Double($0.count) }
         let refSet = Set(reference)
-        let inMonth = spending.filter { $0.month == month }
-        let before = spending.filter { $0.month < month }
+        var inMonth: [Transaction] = []
+        var refTotals: [Month: Double] = [:]
+        var pastByCategory: [Category: [Double]] = [:]
+        var perMonth: [Month: [Category: Double]] = [:]
+        for t in spending {
+            if t.month == month {
+                inMonth.append(t)
+            } else if t.month < month {
+                if refSet.contains(t.month) {
+                    refTotals[t.month, default: 0] += t.amount
+                    if !isStory(t) { perMonth[t.month, default: [:]][t.category, default: 0] += t.amount }
+                }
+                if t.amount > 0 && !isStory(t) { pastByCategory[t.category, default: []].append(t.amount) }
+            }
+        }
         let total = inMonth.reduce(0) { $0 + $1.amount }
-        let usual = usualOf(reference.map { m in spending.filter { $0.month == m }.reduce(0) { $0 + $1.amount } })
+        let usual = usualOf(reference.map { refTotals[$0] ?? 0 })
         let delta = cents(total - usual)
         let label = month.name
         if abs(delta) < max(75, usual * 0.08) {
@@ -113,11 +126,11 @@ enum ChangeEngine {
         }
 
         // 2. One large charge, far bigger than that category's usual purchase.
-        var pastByCategory: [Category: [Double]] = [:]
-        for t in before where t.amount > 0 && !isStory(t) { pastByCategory[t.category, default: []].append(t.amount) }
+        let pastMedians: [Category: (count: Int, median: Double)] = pastByCategory.mapValues { ($0.count, median($0)) }
         for t in inMonth where !attributed.contains(t.id) && t.amount >= 150 && t.category != .unsorted {
-            let past = pastByCategory[t.category] ?? []
-            let unusual = past.count >= 5 ? t.amount >= median(past) * 4 : t.amount >= 750
+            let unusual: Bool
+            if let stats = pastMedians[t.category], stats.count >= 5 { unusual = t.amount >= stats.median * 4 }
+            else { unusual = t.amount >= 750 }
             guard unusual else { continue }
             attributed.insert(t.id)
             candidates.append(Driver(id: "big-\(t.id)", kind: .oneOff, title: t.merchant, amount: cents(t.amount), target: .charges([t.id], title: "\(t.merchant), \(t.date.formatted(.dateTime.month(.abbreviated).day()))"),
@@ -155,8 +168,6 @@ enum ChangeEngine {
         var remaining: [Category: Double] = [:]
         for t in inMonth where !attributed.contains(t.id) { remaining[t.category, default: 0] += t.amount }
         for (c, v) in priceAdjust { remaining[c, default: 0] -= v }
-        var perMonth: [Month: [Category: Double]] = [:]
-        for t in spending where refSet.contains(t.month) && !isStory(t) { perMonth[t.month, default: [:]][t.category, default: 0] += t.amount }
         var categories = Set(remaining.keys)
         for m in reference { categories.formUnion(perMonth[m]?.keys.map { $0 } ?? []) }
         for c in categories.sorted(by: { $0.rawValue < $1.rawValue }) {
@@ -184,8 +195,9 @@ enum ChangeEngine {
         let window = Set((0..<12).map { end.adding(-$0) }).intersection(present)
         let now = window, then = Set(window.map { $0.adding(-12) }).intersection(present)
         guard now.count >= 10, then.count == now.count else { return nil }
-        let newest = spending.map(\.date).max().map { Month(date: $0) }
-        let soFar = newest.flatMap { month in now.contains(month) && month.isInProgress(newestCharge: spending.map(\.date).max() ?? .now) ? month.name : nil }
+        let maxDate = spending.max(by: { $0.date < $1.date })?.date
+        let newest = maxDate.map { Month(date: $0) }
+        let soFar = newest.flatMap { month in now.contains(month) && month.isInProgress(newestCharge: maxDate ?? .now) ? month.name : nil }
         func year(_ e: Explanation) -> Explanation { var e = e; e.soFar = soFar; e.months = now.count; return e }
         let storyOf = storyIndex(stories)
         let nowCharges = spending.filter { now.contains($0.month) }, thenCharges = spending.filter { then.contains($0.month) }
@@ -201,7 +213,7 @@ enum ChangeEngine {
             guard abs(amount) >= 1 else { continue }
             let story = stories[index]
             candidates.append(Driver(id: "story-\(story.id)", kind: .story, title: story.name, amount: cents(amount), target: .story(story.id, story.name),
-                                     fallback: "\(story.name) added \(whole(abs(amount)))"))
+                                     fallback: "\(story.name) \(amount >= 0 ? "added" : "took off") \(whole(abs(amount)))"))
         }
         let oldTrips = thenCharges.filter { storyOf[$0.id] != nil }
         let oldTripTotal = oldTrips.reduce(0) { $0 + $1.amount }

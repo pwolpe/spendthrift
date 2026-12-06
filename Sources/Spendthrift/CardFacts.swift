@@ -107,11 +107,22 @@ enum CardEngine {
 
         var verdict: Verdict { feesPaid < 0.5 ? .noFee : creditsBack >= feesPaid ? .paysItsWay : .costs(feesPaid - creditsBack) }
 
-        static func == (a: Card, b: Card) -> Bool { a.id == b.id && a.findings == b.findings && a.spent == b.spent && a.creditsBack == b.creditsBack }
+        static func == (a: Card, b: Card) -> Bool {
+            a.id == b.id && a.name == b.name && a.findings == b.findings && a.spent == b.spent
+                && a.creditsBack == b.creditsBack && a.feesPaid == b.feesPaid && a.interest == b.interest
+                && a.charges == b.charges && a.fees == b.fees && a.benefits == b.benefits && a.years == b.years
+        }
         func hash(into hasher: inout Hasher) { hasher.combine(id) }
     }
 
     private static let calendar = Calendar.current
+    private static let printedAllowanceRE = try! NSRegularExpression(pattern: #"\$\s?[\d,]+(\.\d\d)?\s*/\s*(YEAR|YR)"#, options: .caseInsensitive)
+    private static let annualFeeRE = try! NSRegularExpression(pattern: #"(ANNUAL (MEMBERSHIP )?FEE|MEMBERSHIP FEE)"#, options: .caseInsensitive)
+    private static let nonFeeHolderWords: Set<String> = [
+        "renewal", "additional", "card", "cardmember", "authorized", "plan", "annual", "membership", "fee",
+        "american", "express", "amex", "chase", "citi", "capital", "platinum", "gold", "sapphire", "reserve",
+        "preferred", "business", "personal", "account", "companion", "basic", "primary",
+    ]
 
     // MARK: Reading a line
 
@@ -134,7 +145,9 @@ enum CardEngine {
 
     /// "$300/YEAR" in a credit line: the statement saying how much a year of it is.
     static func printedAllowance(_ description: String) -> Double? {
-        guard description.contains("$"), let match = description.range(of: #"\$\s?[\d,]+(\.\d\d)?\s*/\s*(YEAR|YR)"#, options: [.regularExpression, .caseInsensitive]) else { return nil }
+        guard description.contains("$"),
+              let m = printedAllowanceRE.firstMatch(in: description, range: NSRange(description.startIndex..., in: description)),
+              let match = Range(m.range, in: description) else { return nil }
         return Double(description[match].filter { $0.isNumber || $0 == "." })
     }
 
@@ -142,10 +155,17 @@ enum CardEngine {
     static func annualFee(_ description: String) -> (isFee: Bool, who: String?) {
         // (Nearly every line is not a fee: say so cheaply before the pattern is tried.)
         guard description.range(of: " fee", options: .caseInsensitive) != nil,
-              let match = description.range(of: #"(ANNUAL (MEMBERSHIP )?FEE|MEMBERSHIP FEE)"#, options: [.regularExpression, .caseInsensitive]) else { return (false, nil) }
+              let m = annualFeeRE.firstMatch(in: description, range: NSRange(description.startIndex..., in: description)),
+              let match = Range(m.range, in: description) else { return (false, nil) }
         let before = description[..<match.lowerBound].trimmingCharacters(in: .whitespaces)
         let first = before.split(separator: " ").first.map(String.init)
-        return (true, first.map { $0.prefix(1).uppercased() + $0.dropFirst().lowercased() })
+        let who: String? = first.flatMap { word in
+            let lower = word.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            guard !lower.isEmpty, word.allSatisfy({ $0.isLetter || $0 == "-" || $0 == "'" }),
+                  !nonFeeHolderWords.contains(lower) else { return nil }
+            return word.prefix(1).uppercased() + word.dropFirst().lowercased()
+        }
+        return (true, who)
     }
 
     // MARK: Stretches of time
@@ -331,7 +351,9 @@ enum CardEngine {
             let lately = benefit.missed.filter { $0.end > yearAgo && benefit.cadence != .yearly }
             let short = lately.reduce(0) { $0 + benefit.usual - $1.received }
             let astray = lately.flatMap(\.elsewhere)
-            if !astray.isEmpty, let shop = benefit.shops.first {
+            if !astray.isEmpty {
+                let shopNames = Set(astray.map(\.merchant)).sorted()
+                let shop = shopNames.isEmpty ? (benefit.shops.first ?? benefit.name) : shopNames.joined(separator: " and ")
                 let where_ = Set(astray.compactMap { names[$0.accountID] ?? $0.account }).sorted().joined(separator: " and ")
                 found.append(Finding(id: "wrong-\(benefit.id)", kind: .wrongCard,
                                      text: "\(money(astray.reduce(0) { $0 + $1.amount })) went to \(shop) on \(where_) in \(lately.filter { !$0.elsewhere.isEmpty }.map(\.label).joined(separator: " and ")), when the \(benefit.name) on this card did not come in full.",

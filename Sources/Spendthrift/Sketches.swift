@@ -3,7 +3,12 @@ import Foundation
 /// A payee in a few words, from nothing but when it was paid: "Tuesdays, mostly", "only in summer",
 /// "three times in one week of March 2023". Pure; nil when there is nothing particular to say.
 enum PayeeSketch {
-    private static let calendar = Calendar.current
+    private static let calendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        cal.locale = .autoupdatingCurrent
+        return cal
+    }()
 
     /// `days` are the days it was paid (purchases only). `trips` names the trip each of those fell
     /// in, if any, in the same order.
@@ -73,7 +78,7 @@ enum PayeeSketch {
 /// lines out.
 enum ImportStory {
     struct Line: Identifiable, Hashable {
-        var id: String { text }
+        let id = UUID()
         var symbol: String
         var text: String
         var charges: Set<UUID> = []
@@ -100,9 +105,9 @@ enum ImportStory {
         // Somewhere new.
         // (By name: one payee may be spelled several ways on statements.)
         let known = Set(before.map(\.merchant))
-        var fresh: [String] = [], freshIDs: Set<UUID> = []
+        var fresh: [String] = [], freshSeen: Set<String> = [], freshIDs: Set<UUID> = []
         for t in things where !known.contains(t.merchant) {
-            if !fresh.contains(t.merchant) { fresh.append(t.merchant) }
+            if freshSeen.insert(t.merchant).inserted { fresh.append(t.merchant) }
             freshIDs.insert(t.id)
         }
         if !fresh.isEmpty, !before.isEmpty {

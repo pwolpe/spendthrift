@@ -59,9 +59,21 @@ enum StatementSchedule {
     /// The close a month after `close`, on the account's day (or the month's last day, if it is shorter).
     static func nextClose(after close: Date, day: Int) -> Date {
         let cal = Calendar.current
-        let first = cal.date(from: cal.dateComponents([.year, .month], from: close)).flatMap { cal.date(byAdding: .month, value: 1, to: $0) } ?? close
-        let length = cal.range(of: .day, in: .month, for: first)?.count ?? 28
-        return cal.date(byAdding: .day, value: min(day, length) - 1, to: first) ?? first
+        func dayInMonth(offset: Int) -> Date {
+            let first = cal.date(from: cal.dateComponents([.year, .month], from: close)).flatMap { cal.date(byAdding: .month, value: offset, to: $0) } ?? close
+            let length = cal.range(of: .day, in: .month, for: first)?.count ?? 28
+            return cal.date(byAdding: .day, value: min(day, length) - 1, to: first) ?? first
+        }
+        var next = dayInMonth(offset: 1)
+        let gap = cal.dateComponents([.day], from: close, to: next).day ?? 30
+        if gap < 15 {
+            // A close shifted early onto the end of the previous month (e.g. day=1 closed on Apr 30): jump a full cycle.
+            next = dayInMonth(offset: 2)
+        } else if gap > 45 {
+            // A month-end close shifted late onto the 1st of the next month (e.g. day=31 closed on Jun 1): close at end of this month.
+            next = dayInMonth(offset: 0)
+        }
+        return next
     }
 
     /// - inDownloads: accounts with a statement sitting in Downloads that hasn't been added yet.
@@ -74,9 +86,12 @@ enum StatementSchedule {
             // Two copies of one statement, or a statement read twice: one close a month.
             var newestInMonth: [String: Closing] = [:]
             for c in list { let key = String(c.day.prefix(7)); if (newestInMonth[key]?.day ?? "") < c.day { newestInMonth[key] = c } }
-            let ordered = newestInMonth.values.sorted { $0.day < $1.day }
-            let closes = ordered.compactMap { DateParsing.parse($0.day, format: "yyyy-MM-dd") }
-            guard let last = closes.last, let newest = ordered.last else { return nil }
+            let pairs = newestInMonth.values.sorted { $0.day < $1.day }.compactMap { closing -> (closing: Closing, date: Date)? in
+                DateParsing.parse(closing.day, format: "yyyy-MM-dd").map { (closing, $0) }
+            }
+            guard let newest = pairs.last else { return nil }
+            let closes = pairs.map(\.date)
+            let last = newest.date
             let day = closingDay(closes)
             var missing: [Date] = []
             var next = nextClose(after: last, day: day)
@@ -87,7 +102,7 @@ enum StatementSchedule {
             let state: State = missing.isEmpty ? .notYet : missing.count >= quietAfter ? .quiet
                 : inDownloads.contains(account.id) ? .inDownloads : .ready
             return Due(accountID: account.id, account: account.name, lastHere: last, missing: missing,
-                       upcoming: next, estimated: !newest.printed, state: state)
+                       upcoming: next, estimated: !newest.closing.printed, state: state)
         }
         .sorted { a, b in
             if a.isWaiting != b.isWaiting { return a.isWaiting }

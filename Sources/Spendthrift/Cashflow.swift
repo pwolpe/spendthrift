@@ -49,12 +49,17 @@ enum CashflowExport {
     static func build(_ transactions: [Transaction], accounts: [(id: UUID, name: String)],
                       periodEnds: [UUID: String], now: Date = .now) -> File {
         let day = { (d: Date) in DateParsing.iso.string(from: d) }
-        let cents = { (x: Double) in (x * 100).rounded() / 100 }
+        let cents = { (x: Double) -> Double in
+            let v = (x * 100).rounded() / 100
+            return v == 0 ? 0 : v
+        }
 
         let byAccount = Dictionary(grouping: transactions, by: \.accountID)
         let accountLines: [AccountLine] = accounts.compactMap { account in
             guard let lines = byAccount[account.id], let first = lines.map(\.date).min(), let last = lines.map(\.date).max() else { return nil }
-            return AccountLine(name: account.name, first_date: day(first), covered_through: periodEnds[account.id] ?? day(last))
+            let lastDay = day(last)
+            let covered = periodEnds[account.id].map { max($0, lastDay) } ?? lastDay
+            return AccountLine(name: account.name, first_date: day(first), covered_through: covered)
         }
 
         var monthLines: [MonthLine] = []

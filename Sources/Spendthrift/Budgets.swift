@@ -44,14 +44,21 @@ enum BudgetEngine {
     /// The median of the six complete months before `month`, trips and events left out, to the nearest $10.
     /// A category needs three months with spending in them and a figure of at least $25.
     static func targets(before month: Month, in all: [Transaction], stories: [Story]) -> [Category: Double] {
-        let inStory = Set(stories.flatMap(\.entryIDs))
-        let spending = all.filter(\.countsAsSpending)
-        let present = Set(spending.map(\.month))
+        targets(before: month, in: all, inStory: Set(stories.flatMap(\.entryIDs)))
+    }
+
+    private static func targets(before month: Month, in all: [Transaction], inStory: Set<UUID>) -> [Category: Double] {
+        var present: Set<Month> = []
+        var spending: [Transaction] = []
+        for t in all where t.countsAsSpending {
+            present.insert(t.month)
+            if t.month < month && !inStory.contains(t.id) { spending.append(t) }
+        }
         let window = present.filter { $0 < month }.sorted().suffix(monthsLookedAt)
         guard window.count >= 3 else { return [:] }
         let inWindow = Set(window)
         var sums: [Category: [Month: Double]] = [:]
-        for t in spending where inWindow.contains(t.month) && !inStory.contains(t.id) { sums[t.category, default: [:]][t.month, default: 0] += t.amount }
+        for t in spending where inWindow.contains(t.month) { sums[t.category, default: [:]][t.month, default: 0] += t.amount }
         var out: [Category: Double] = [:]
         let budgetable = Set(Category.spendingCases)
         for (category, byMonth) in sums where budgetable.contains(category) {
@@ -68,7 +75,7 @@ enum BudgetEngine {
     /// Where `month` stands. `asOf` is the date of the newest charge: a month it falls inside is still going.
     static func summary(for month: Month, in all: [Transaction], stories: [Story], overrides: [String: Double], asOf: Date) -> Summary {
         let inStory = Set(stories.flatMap(\.entryIDs))
-        let computed = targets(before: month, in: all, stories: stories)
+        let computed = targets(before: month, in: all, inStory: inStory)
         let cal = Calendar.current
         let days = cal.range(of: .day, in: .month, for: month.firstDay)?.count ?? 30
         let day = cal.component(.day, from: asOf)

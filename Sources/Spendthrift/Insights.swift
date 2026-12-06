@@ -70,8 +70,9 @@ enum InsightEngine {
         var out: [Insight] = []
 
         // New subscriptions & price increases
+        let positiveByMerchant = Dictionary(grouping: spending.filter { $0.amount > 0 }, by: \.merchant)
         for sub in subscriptions(asOf: month, in: all) {
-            let history = spending.filter { $0.merchant == sub.merchant }.sorted { $0.date < $1.date }
+            let history = (positiveByMerchant[sub.merchant] ?? []).sorted { $0.date < $1.date }
             guard let first = history.first else { continue }
             let firstMonth = first.month
             if firstMonth >= month.adding(-1), firstMonth > firstDataMonth {
@@ -97,7 +98,7 @@ enum InsightEngine {
             let sorted = group.sorted { $0.date < $1.date }
             for (a, b) in zip(sorted, sorted.dropFirst())
             where Calendar.current.dateComponents([.day], from: a.date, to: b.date).day ?? 99 <= 1 {
-                out.append(Insight(id: "dup-\(a.merchant)-\(DateParsing.iso.string(from: a.date))-\(a.amount)", kind: .duplicate,
+                out.append(Insight(id: "dup-\(a.merchant)-\(a.account)-\(DateParsing.iso.string(from: a.date))-\(a.amount)", kind: .duplicate,
                                    title: "Possible double charge at \(a.merchant)",
                                    detail: "Two charges of \(Money.format(a.amount)) on \(a.date.formatted(.dateTime.month(.abbreviated).day())). Worth a quick look.",
                                    target: .charges([a.id, b.id], title: "Possible double charge at \(a.merchant)")))
@@ -107,15 +108,17 @@ enum InsightEngine {
 
         // Unusually large purchases
         let earlier = spending.filter { $0.month < month && $0.amount > 0 }
-        let byCategory = Dictionary(grouping: earlier, by: \.category)
+        let categoryStats: [Category: (count: Int, median: Double, max: Double)] = Dictionary(grouping: earlier, by: \.category).mapValues { list in
+            let past = list.map(\.amount).sorted()
+            return (past.count, past[past.count / 2], past.last ?? 0)
+        }
         let unusual = thisMonth.filter { t in
             guard t.amount >= 150, t.category != .unsorted else { return false }
-            let past = (byCategory[t.category] ?? []).map(\.amount).sorted()
-            guard past.count >= 5 else { return t.amount >= 750 }
-            return t.amount >= past[past.count / 2] * 4 && t.amount >= (past.last ?? 0) * 0.9
+            guard let stats = categoryStats[t.category], stats.count >= 5 else { return t.amount >= 750 }
+            return t.amount >= stats.median * 4 && t.amount >= stats.max * 0.9
         }
         for t in unusual.sorted(by: { $0.amount > $1.amount }).prefix(3) {
-            out.append(Insight(id: "big-\(t.merchant)-\(DateParsing.iso.string(from: t.date))-\(t.amount)", kind: .unusual,
+            out.append(Insight(id: "big-\(t.merchant)-\(DateParsing.iso.string(from: t.date))-\(t.amount)-\(t.id.uuidString)", kind: .unusual,
                                title: "Bigger than usual: \(t.merchant)",
                                detail: "\(Money.format(t.amount)) on \(t.date.formatted(.dateTime.month(.abbreviated).day())), more than a typical \(t.category.displayName) purchase.",
                                target: .charges([t.id], title: "Bigger than usual: \(t.merchant)")))
@@ -233,11 +236,12 @@ enum AwardEngine {
             }
         }
 
-        // Lifetime achievement: the longest-running regular charge.
+        // Lifetime achievement: the longest-running regular charge (up through this month).
         let subs = InsightEngine.subscriptions(asOf: month, in: all)
+        var monthsByMerchant: [String: Set<Month>] = [:]
+        for t in spending where t.month <= month { monthsByMerchant[t.merchant, default: []].insert(t.month) }
         let lifetime = subs.map { sub -> (Subscription, Int) in
-            let months = Set(spending.filter { $0.merchant == sub.merchant }.map { $0.month }).count
-            return (sub, months)
+            (sub, monthsByMerchant[sub.merchant]?.count ?? 0)
         }.filter { !usedWinners.contains($0.0.merchant) }.max { $0.1 < $1.1 }
         if let (sub, months) = lifetime, months >= 3 {
             awards.append(Award(title: "Longest running", winner: sub.merchant, value: "\(months) months running",
@@ -256,7 +260,8 @@ enum RecapWriter {
     @MainActor
     static func recap(month: Month, total: Double, previous: Double?, awards: [Award], insights: [Insight]) async -> String {
         let fallback = fallbackText(month: month, total: total, previous: previous, awards: awards)
-        let key = "\(month.key)|\(Int(total))|\(awards.map(\.winner).joined())|\(insights.count)"
+        let prevKey = previous.map { String(Int($0)) } ?? "-"
+        let key = "\(month.key)|\(Int(total))|\(prevKey)|\(awards.map(\.winner).joined())|\(insights.count)"
         if let cached = cache[key] { return cached }
         guard CloudAI.isEnabled else { return fallback }
 
@@ -268,8 +273,12 @@ enum RecapWriter {
         // Every number in the text must be one we supplied.
         func numbersAreReal(_ text: String) -> Bool {
             let digits = CharacterSet(charactersIn: "0123456789,").inverted
-            let allowed = Set(facts.joined(separator: " ").components(separatedBy: digits).filter { $0.count >= 2 })
-            return !text.isEmpty && text.components(separatedBy: digits).filter { $0.count >= 2 }.allSatisfy(allowed.contains)
+            let commas = CharacterSet(charactersIn: ",")
+            func tokens(_ s: String) -> [String] {
+                s.components(separatedBy: digits).map { $0.trimmingCharacters(in: commas) }.filter { $0.count >= 2 }
+            }
+            let allowed = Set(tokens(facts.joined(separator: " ")))
+            return !text.isEmpty && tokens(text).allSatisfy(allowed.contains)
         }
         let voice = """
             You are the voice of Spendthrift, a personal spending app with the manner of a dry, fond bookkeeper who is quietly amused by where the money goes. Speak to the person as \"you\"; never name them or guess their job.
@@ -361,7 +370,7 @@ struct CeremonyCard: View {
                 }
             }
         }
-        .task(id: "\(month.key)-\(store.transactions.count)-\(insights.count)") {
+        .task(id: "\(month.key)-\(store.revision)-\(insights.count)") {
             let total = store.totalSpent(in: month)
             let prevMonth = month.adding(-1)
             let previous = store.months.contains(prevMonth) ? store.totalSpent(in: prevMonth) : nil

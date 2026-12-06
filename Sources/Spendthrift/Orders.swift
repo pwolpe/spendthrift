@@ -33,7 +33,7 @@ struct OrderItem: Codable, Hashable {
     }
     /// The order's own page at the shop (the person has to be signed in there to see it).
     var orderURL: URL? {
-        guard shop != .groceries, orderID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return nil }
+        guard shop != .groceries, !orderID.isEmpty, orderID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return nil }
         return URL(string: "https://www.amazon.com/gp/your-account/order-details?orderID=\(orderID)")
     }
 
@@ -342,10 +342,11 @@ enum OrderMatcher {
     static func match(_ charges: [Charge], to items: [OrderItem], pins: [String: String] = [:]) -> [String: OrderMatch] {
         let days = items.map { dayNumber($0.date) }
         var free = Set(items.indices.filter { items[$0].cents >= 0 })
-        var result: [String: OrderMatch] = [:]
+        var resultByID: [UUID: OrderMatch] = [:]
         let pinnedOrder = { (charge: Charge) in pins[charge.id.uuidString] ?? pins[charge.id.uuidString.lowercased()] }
         let everyCharge = charges
         let charges = charges.filter { $0.cents > 0 && pinnedOrder($0) == nil }.sorted { ($0.date, $0.cents, $0.id.uuidString) < ($1.date, $1.cents, $1.id.uuidString) }
+        let chargeDays = charges.map { dayNumber($0.date) }
 
         // Items by day, so a charge only looks at the days around it.
         var onDay: [Int: [Int]] = [:]
@@ -353,8 +354,7 @@ enum OrderMatcher {
 
         /// Unclaimed items of the charge's shop, shipped from `before` days before the charge to `after` days after it,
         /// grouped (by shipment, or by order).
-        func groups(_ charge: Charge, before: Int, after: Int, by key: (OrderItem) -> String) -> [[Int]] {
-            let day = dayNumber(charge.date)
+        func groups(_ charge: Charge, day: Int, before: Int, after: Int, by key: (OrderItem) -> String) -> [[Int]] {
             var order: [String] = [], found: [String: [Int]] = [:]
             for d in (day - before)...(day + after) {
                 for i in onDay[d] ?? [] where free.contains(i) && items[i].shop == charge.shop {
@@ -366,11 +366,11 @@ enum OrderMatcher {
             return order.compactMap { found[$0] }
         }
         func take(_ charge: Charge, _ group: [Int], _ kind: OrderMatch.Kind) {
-            result[charge.id.uuidString] = OrderMatch(items: group, kind: kind)
+            resultByID[charge.id] = OrderMatch(items: group, kind: kind)
             free.subtract(group)
         }
         func total(_ group: [Int]) -> Int { group.reduce(0) { $0 + items[$1].cents } }
-        func gap(_ charge: Charge, _ group: [Int]) -> Int { abs(dayNumber(charge.date) - days[group[0]]) }
+        func gap(_ day: Int, _ group: [Int]) -> Int { abs(day - days[group[0]]) }
 
         // 1. To the cent: one shipment, then everything an order shipped that day, then a whole order.
         let groupings: [(OrderItem) -> String] = [
@@ -379,9 +379,10 @@ enum OrderMatcher {
             { $0.orderID },
         ]
         for grouping in groupings {
-            for charge in charges where result[charge.id.uuidString] == nil {
-                let fits = groups(charge, before: 8, after: 3, by: grouping).filter { total($0) == charge.cents }
-                if let best = fits.min(by: { gap(charge, $0) < gap(charge, $1) }) { take(charge, best, .exact) }
+            for (ci, charge) in charges.enumerated() where resultByID[charge.id] == nil {
+                let cDay = chargeDays[ci]
+                let fits = groups(charge, day: cDay, before: 8, after: 3, by: grouping).filter { total($0) == charge.cents }
+                if let best = fits.min(by: { gap(cDay, $0) < gap(cDay, $1) }) { take(charge, best, .exact) }
             }
         }
 
@@ -397,15 +398,15 @@ enum OrderMatcher {
                 let unclaimed = all.filter(free.contains)
                 let group = unclaimed.isEmpty ? (given[order] ?? all) : unclaimed
                 given[order] = group
-                result[charge.id.uuidString] = OrderMatch(items: group, kind: .recorded)
+                resultByID[charge.id] = OrderMatch(items: group, kind: .recorded)
                 free.subtract(group)
             }
         }
 
         // 2. Groceries: weighed items, bag fees and tips move the charge off the items, so go by
         //    the order's listed total and accept the nearest one within a quarter (or $3).
-        for charge in charges where charge.shop == .groceries && result[charge.id.uuidString] == nil {
-            let near = groups(charge, before: 3, after: 2, by: { $0.orderID }).compactMap { group -> (off: Int, group: [Int])? in
+        for (ci, charge) in charges.enumerated() where charge.shop == .groceries && resultByID[charge.id] == nil {
+            let near = groups(charge, day: chargeDays[ci], before: 3, after: 2, by: { $0.orderID }).compactMap { group -> (off: Int, group: [Int])? in
                 let listed = items[group[0]].listedCents ?? total(group)
                 let off = abs(charge.cents - listed)
                 return off <= max(300, listed / 4) ? (off, group) : nil
@@ -415,37 +416,46 @@ enum OrderMatcher {
 
         // 3. A charge a little under a shipment: points or a gift balance paid the difference, and
         //    the export doesn't say so. Closest pairs first, so a near miss can't take a better fit's shipment.
-        while true {
-            var best: (share: Double, gap: Int, charge: Charge, group: [Int])?
-            for charge in charges where charge.shop == .store && result[charge.id.uuidString] == nil {
-                for group in groups(charge, before: 4, after: 2, by: { $0.orderID + "|" + $0.date }) {
-                    let sum = total(group), short = sum - charge.cents
-                    guard short > 0, short <= max(200, sum * 12 / 100) else { continue }
-                    let candidate = (Double(short) / Double(sum), gap(charge, group), charge, group)
-                    if best == nil || (candidate.0, candidate.1) < (best!.share, best!.gap) { best = candidate }
-                }
+        //    Because orderID|date groups are disjoint, all valid pairs can be ranked in one pass.
+        var step3: [(share: Double, gap: Int, chargeIdx: Int, groupOrder: Int, key: String, group: [Int])] = []
+        for (ci, charge) in charges.enumerated() where charge.shop == .store && resultByID[charge.id] == nil {
+            let cDay = chargeDays[ci]
+            for (gi, group) in groups(charge, day: cDay, before: 4, after: 2, by: { $0.orderID + "|" + $0.date }).enumerated() {
+                let sum = total(group), short = sum - charge.cents
+                guard short > 0, short <= max(200, sum * 12 / 100) else { continue }
+                let first = items[group[0]]
+                step3.append((Double(short) / Double(sum), gap(cDay, group), ci, gi, first.orderID + "|" + first.date, group))
             }
-            guard let best else { break }
-            take(best.charge, best.group, .lessCredit)
+        }
+        step3.sort { ($0.share, $0.gap, $0.chargeIdx, $0.groupOrder) < ($1.share, $1.gap, $1.chargeIdx, $1.groupOrder) }
+        var usedGroupKeys: Set<String> = []
+        for candidate in step3 {
+            let charge = charges[candidate.chargeIdx]
+            guard resultByID[charge.id] == nil, usedGroupKeys.insert(candidate.key).inserted else { continue }
+            take(charge, candidate.group, .lessCredit)
         }
 
         // 4. A gift balance paid part: the charge is below a shipment the history says was paid
         //    "gift card and card". How much the balance covered isn't recorded, so this is only taken
         //    when one shipment, and only one, could be it.
-        for charge in charges where charge.shop == .store && result[charge.id.uuidString] == nil {
-            let could = groups(charge, before: 6, after: 2, by: { $0.orderID + "|" + $0.date })
+        for (ci, charge) in charges.enumerated() where charge.shop == .store && resultByID[charge.id] == nil {
+            let could = groups(charge, day: chargeDays[ci], before: 6, after: 2, by: { $0.orderID + "|" + $0.date })
                 .filter { group in total(group) > charge.cents && group.contains { items[$0].giftPart == true } }
             if could.count == 1 { take(charge, could[0], .lessCredit) }
         }
 
         // 5. Slow to ship: a pre-order or a back-order is charged weeks from the date the history gives.
         //    The amount still has to be exact, and again only one shipment (or whole order) may fit.
-        for charge in charges where result[charge.id.uuidString] == nil {
-            let wide = groups(charge, before: 45, after: 45, by: { $0.orderID + "|" + $0.date }).filter { total($0) == charge.cents }
-                + groups(charge, before: 45, after: 45, by: { $0.orderID }).filter { total($0) == charge.cents }
+        for (ci, charge) in charges.enumerated() where resultByID[charge.id] == nil {
+            let cDay = chargeDays[ci]
+            let wide = groups(charge, day: cDay, before: 45, after: 45, by: { $0.orderID + "|" + $0.date }).filter { total($0) == charge.cents }
+                + groups(charge, day: cDay, before: 45, after: 45, by: { $0.orderID }).filter { total($0) == charge.cents }
             let distinct = Dictionary(grouping: wide, by: { items[$0[0]].orderID })
             if distinct.count == 1, let group = wide.first { take(charge, group, .exact) }
         }
+        var result: [String: OrderMatch] = [:]
+        result.reserveCapacity(resultByID.count)
+        for (id, match) in resultByID { result[id.uuidString] = match }
         return result
     }
 }
