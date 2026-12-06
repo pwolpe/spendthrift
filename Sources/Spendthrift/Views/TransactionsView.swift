@@ -125,7 +125,7 @@ struct TransactionsView: View {
             }
         } primaryAction: { ids in
             // Double-click a charge: everything ever spent at that place.
-            if let t = store.transactions.first(where: { ids.contains($0.id) }) { store.showPlace(t.merchant) }
+            if let t = store.transactions(withIDs: ids).first { store.showPlace(t.merchant) }
         }
         // Space bar, as in Finder: a quick look at the charge in its original statement.
         .onKeyPress(.space) {
@@ -155,7 +155,7 @@ private struct FilterBar: View {
 
     var body: some View {
         @Bindable var store = store
-        let spent = rows.filter(\.countsAsSpending).reduce(0) { $0 + $1.amount }
+        let spent = store.filteredSpent(store.transactionFilter, search: store.transactionSearch)
         HStack(spacing: 10) {
             Picker("Month", selection: $store.transactionFilter.month) {
                 Text("All Months").tag(Month?.none)
@@ -185,6 +185,12 @@ private struct FilterBar: View {
             }
             if let id = store.transactionFilter.storyID {
                 chip(store.stories.first { $0.id == id }?.name ?? "One trip", symbol: "airplane") { store.transactionFilter.storyID = nil }
+            }
+            if store.transactionFilter.ids != nil {
+                chip(store.transactionFilter.title ?? "Selected charges", symbol: "line.3.horizontal.decrease.circle.fill") {
+                    store.transactionFilter.ids = nil
+                    store.transactionFilter.title = nil
+                }
             }
             if store.transactionFilter != TransactionFilter() {
                 Button("Clear") { store.transactionFilter = TransactionFilter() }
@@ -438,10 +444,12 @@ struct TransactionInspector: View {
         // Leaving a charge saves what was typed about it, whether or not Return was pressed.
         .onChange(of: transaction.id) { old, _ in
             store.setNote(note, for: old)
+            separating = false
             name = transaction.merchant; note = transaction.note ?? ""
         }
         .onDisappear { store.setNote(note, for: transaction.id) }
         .onChange(of: transaction.merchant) { name = transaction.merchant }
+        .onChange(of: transaction.note) { note = transaction.note ?? "" }
     }
 
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -464,17 +472,17 @@ private struct PlaceHistory: View {
         let bars = Dictionary(grouping: transactions, by: \.month)
             .map { month, charges in
                 let net = charges.reduce(0) { $0 + $1.amount }, spent = charges.filter { $0.amount > 0 }.reduce(0) { $0 + $1.amount }
-                return total < 0 ? MonthBars.Bar(month: month, total: 0) : MonthBars.Bar(month: month, total: spent, back: spent - net)
+                return total < 0 ? MonthBars.Bar(month: month, total: abs(net)) : MonthBars.Bar(month: month, total: spent, back: spent - net)
             }
             .sorted { $0.month < $1.month }
         let name = transactions.first?.merchant ?? ""
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                stat("Total", Money.format(total, cents: false))
+                stat(total < 0 ? "Received" : "Total", Money.format(abs(total), cents: false))
                 Spacer()
                 stat("Visits", "\(transactions.count)")
                 Spacer()
-                stat("Usually", Money.format(total / Double(transactions.count)))
+                stat("Usually", Money.format(abs(total) / Double(max(transactions.count, 1))))
             }
             if bars.count > 1 {
                 MonthBars(bars: bars, height: 70, compact: true, help: "Click a month to see its charges at \(name)") { month in

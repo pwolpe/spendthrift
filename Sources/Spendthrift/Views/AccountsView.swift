@@ -142,8 +142,18 @@ struct CoverageCard: View {
         let id: String
         let name: String
         let have: Set<Month>
+        let earliest: Month?
         let missing: Set<Month>
         var neverAdded = false
+
+        init(id: String, name: String, have: Set<Month>, missing: Set<Month>, neverAdded: Bool = false) {
+            self.id = id
+            self.name = name
+            self.have = have
+            self.earliest = have.min()
+            self.missing = missing
+            self.neverAdded = neverAdded
+        }
     }
 
     private var rows: [Row] {
@@ -192,7 +202,7 @@ struct CoverageCard: View {
             let start = Month(year: since, month: 1)
             let missingCount = rows.reduce(0) { $0 + $1.missing.filter { $0 >= start }.count }
             let never = rows.filter(\.neverAdded)
-            let reaching = rows.filter { !$0.neverAdded && ($0.have.min() ?? last) <= start }.count
+            let reaching = rows.filter { !$0.neverAdded && ($0.earliest ?? last) <= start }.count
             let real = rows.filter { !$0.neverAdded }.count
             Card {
                 VStack(alignment: .leading, spacing: 14) {
@@ -279,7 +289,7 @@ struct CoverageCard: View {
         let missing = row.missing.filter { $0 >= start }.count
         if row.neverAdded {
             Text("No statements here").font(.caption).foregroundStyle(Theme.caution)
-        } else if let first = row.have.min() {
+        } else if let first = row.earliest {
             if missing > 0 {
                 Text("\(missing) \(missing == 1 ? "month" : "months") missing").font(.caption).foregroundStyle(Theme.caution)
             } else if first <= start {
@@ -305,7 +315,7 @@ struct CoverageCard: View {
                 shape.fill(Theme.caution.opacity(0.9)).help("\(row.name): no statement for \(m.title)")
             } else if row.have.contains(m) {
                 shape.fill(Theme.accent.opacity(0.85)).help("\(row.name): \(m.title) is here")
-            } else if let first = row.have.min(), m < first {
+            } else if let first = row.earliest, m < first {
                 shape.strokeBorder(Color.primary.opacity(0.22), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
                     .help("\(row.name): nothing before \(first.title). If the account was open in \(m.title), that statement isn't here.")
             } else {

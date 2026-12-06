@@ -3,9 +3,6 @@ import Charts
 
 struct OverviewView: View {
     @Environment(BudgetStore.self) private var store
-    /// The bar under the pointer in "Month by month".
-    @State private var hoveredBar: String?
-    @State private var hoveredAngle: Double?
     /// Whether the notices behind the first are on show.
     @State private var showsAllNotices = false
 
@@ -232,10 +229,10 @@ struct OverviewView: View {
             header(m)
             HStack(alignment: .top, spacing: 20) {
                 VStack(spacing: 20) {
-                    if !DebugHooks.off("donut") { breakdownCard(m) }
+                    if !DebugHooks.off("donut") { OverviewBreakdownCard(month: m) }
                 }
                 VStack(spacing: 20) {
-                    if !DebugHooks.off("trend") { trendCard(m) }
+                    if !DebugHooks.off("trend") { OverviewTrendCard(month: m) }
                 }
                 .frame(minWidth: 300, maxWidth: 420)
             }
@@ -527,14 +524,21 @@ struct OverviewView: View {
         }
     }
 
-    // MARK: Breakdown (donut + list)
+}
 
-    private func breakdownCard(_ m: Month) -> some View {
-        let totals = store.categoryTotals(in: m)
+// MARK: Breakdown (donut + list)
+
+private struct OverviewBreakdownCard: View {
+    @Environment(BudgetStore.self) private var store
+    let month: Month
+    @State private var hoveredAngle: Double?
+
+    var body: some View {
+        let totals = store.categoryTotals(in: month)
         let sum = totals.reduce(0) { $0 + $1.total }
         let hovered = hoveredCategory(totals)
 
-        return Card {
+        Card {
             VStack(alignment: .leading, spacing: 20) {
                 SectionHeader(title: "Where it went")
                 if totals.isEmpty {
@@ -559,7 +563,7 @@ struct OverviewView: View {
                                     Text(hovered?.displayName ?? "Total")
                                         .font(.callout)
                                         .foregroundStyle(.secondary)
-                                    Text(Money.format(hovered.flatMap { h in totals.first { $0.category == h }?.total } ?? store.totalSpent(in: m), cents: false))
+                                    Text(Money.format(hovered.flatMap { h in totals.first { $0.category == h }?.total } ?? store.totalSpent(in: month), cents: false))
                                         .font(.title2.weight(.bold))
                                         .monospacedDigit()
                                 }
@@ -571,7 +575,7 @@ struct OverviewView: View {
                     // can briefly be handed while the row beside it is laying itself out.
                     .frame(width: 240, height: 240)
                     // A click on a slice opens that category's charges for the month, like its row below.
-                    .onTapGesture { if let hovered { store.showCharges(TransactionFilter(category: hovered, month: m)) } }
+                    .onTapGesture { if let hovered { store.showCharges(TransactionFilter(category: hovered, month: month)) } }
                     .frame(maxWidth: .infinity)
                     .animation(.snappy, value: hovered)
                     // Swift Charts crashes when it animates a ring from one set of slices into another
@@ -583,7 +587,7 @@ struct OverviewView: View {
                     VStack(spacing: 4) {
                         ForEach(totals, id: \.category) { item in
                             CategoryRow(category: item.category, total: item.total, fraction: item.total / max(sum, 1)) {
-                                store.showCharges(TransactionFilter(category: item.category, month: m))
+                                store.showCharges(TransactionFilter(category: item.category, month: month))
                             }
                         }
                     }
@@ -601,15 +605,21 @@ struct OverviewView: View {
         }
         return nil
     }
+}
 
-    // MARK: Trend
+// MARK: Trend
 
-    private func trendCard(_ m: Month) -> some View {
-        let range = (0..<6).reversed().map { m.adding(-$0) }
-        let first = store.months.first ?? m
+private struct OverviewTrendCard: View {
+    @Environment(BudgetStore.self) private var store
+    let month: Month
+    @State private var hoveredBar: String?
+
+    var body: some View {
+        let range = (0..<6).reversed().map { month.adding(-$0) }
+        let first = store.months.first ?? month
         let data = range.filter { $0 >= first }.map { (month: $0, total: store.totalSpent(in: $0)) }
 
-        return Card {
+        Card {
             VStack(alignment: .leading, spacing: 16) {
                 SectionHeader(title: "Month by month", subtitle: "Click a bar to see what's in it.")
                 Chart(data, id: \.month) { item in
@@ -617,7 +627,7 @@ struct OverviewView: View {
                             y: .value("Spent", max(item.total, 0)),
                             width: .ratio(0.6))
                         .cornerRadius(6)
-                        .foregroundStyle(item.month == m || hoveredBar == item.month.shortName ? Theme.accent.gradient : Theme.accent.opacity(0.3).gradient)
+                        .foregroundStyle(item.month == month || hoveredBar == item.month.shortName ? Theme.accent.gradient : Theme.accent.opacity(0.3).gradient)
                 }
                 .chartYAxis {
                     AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
@@ -638,9 +648,6 @@ struct OverviewView: View {
             }
         }
     }
-
-    // MARK: Top places
-
 }
 
 private struct CategoryRow: View {

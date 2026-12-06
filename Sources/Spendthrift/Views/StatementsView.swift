@@ -69,10 +69,17 @@ struct StatementsView: View {
     // MARK: Choosing an account
 
     private func chooser(_ all: [SourceFile]) -> some View {
+        let validAccountIDs = Set(store.accounts.map(\.id))
+        var byAccount: [UUID: [SourceFile]] = [:]
+        var loose: [SourceFile] = []
+        for s in all {
+            if let id = s.accountID, validAccountIDs.contains(id) { byAccount[id, default: []].append(s) }
+            else { loose.append(s) }
+        }
         // Accounts in the order of their newest statement.
-        let accounts = store.accounts.filter { a in all.contains { $0.accountID == a.id } }
-            .sorted { (files(of: .account($0.id)).first?.lastDate ?? "") > (files(of: .account($1.id)).first?.lastDate ?? "") }
-        let loose = files(of: .loose)
+        let accounts = store.accounts.filter { byAccount[$0.id] != nil }
+            .sorted { (byAccount[$0.id]?.first?.lastDate ?? "") > (byAccount[$1.id]?.first?.lastDate ?? "") }
+        let missingByAccount = Dictionary(uniqueKeysWithValues: store.missingStatements.map { ($0.accountID, $0.months) })
         let missing = store.chargesWithoutOriginal
         return MaybeScroll(scrolls: scrolls) {
             VStack(alignment: .leading, spacing: 22) {
@@ -84,9 +91,9 @@ struct StatementsView: View {
                 StatementsDueCard()
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16, alignment: .top)], alignment: .leading, spacing: 16) {
                     ForEach(accounts) { a in
-                        AccountTile(name: store.accountLabel(a.id), files: files(of: .account(a.id)),
+                        AccountTile(name: store.accountLabel(a.id), files: byAccount[a.id] ?? [],
                                     alsoCovered: Set((a.statementMonths ?? []).compactMap { Month(key: $0) }),
-                                    missing: store.missingStatements.first { $0.accountID == a.id }?.months ?? []) { open(.account(a.id)) }
+                                    missing: missingByAccount[a.id] ?? []) { open(.account(a.id)) }
                     }
                     if !loose.isEmpty {
                         AccountTile(name: "Other files", files: loose, missing: []) { open(.loose) }
@@ -201,22 +208,38 @@ private struct AccountTile: View {
     let name: String
     /// Newest first.
     let files: [SourceFile]
-    /// Months a statement says it covers even though nothing was bought in them.
-    var alsoCovered: Set<Month> = []
     let missing: [Month]
     let open: () -> Void
+    private let first: Month?
+    private let last: Month?
+    private let covered: Set<Month>
+    private let missingSet: Set<Month>
+    private let strip: [Month]
+    private let quiet: Int
+    private let kinds: String
     @State private var hovering = false
+
+    init(name: String, files: [SourceFile], alsoCovered: Set<Month> = [], missing: [Month], open: @escaping () -> Void) {
+        self.name = name
+        self.files = files
+        self.missing = missing
+        self.open = open
+        let withCharges = files.reduce(into: Set<Month>()) { $0.formUnion($1.monthsCovered) }
+        let first = withCharges.min(), last = withCharges.max()
+        let covered = withCharges.union(alsoCovered)
+        let strip: [Month] = (first.flatMap { f in last.map { l in Array(sequence(first: f) { $0 < l ? $0.adding(1) : nil }) } } ?? [])
+        self.first = first
+        self.last = last
+        self.covered = covered
+        self.missingSet = Set(missing)
+        self.strip = strip
+        self.quiet = strip.filter { !covered.contains($0) }.count
+        self.kinds = Array(Set(files.map(\.kind))).sorted().joined(separator: ", ")
+    }
 
     private var isBank: Bool { name.localizedCaseInsensitiveContains("checking") || name.localizedCaseInsensitiveContains("savings") }
 
     var body: some View {
-        let withCharges = files.reduce(into: Set<Month>()) { $0.formUnion($1.monthsCovered) }
-        let last = withCharges.max(), first = withCharges.min()
-        let covered = withCharges.union(alsoCovered)
-        // Every month from the first statement to the last, a mark a month: filled where a statement covers it.
-        // Years of history make it a fine barcode; a hole still shows.
-        let strip: [Month] = (first.flatMap { f in last.map { l in Array(sequence(first: f) { $0 < l ? $0.adding(1) : nil }) } } ?? [])
-        let kinds = Array(Set(files.map(\.kind))).sorted().joined(separator: ", ")
         Button(action: open) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
@@ -243,13 +266,12 @@ private struct AccountTile: View {
                     HStack(spacing: strip.count > 60 ? 0.5 : strip.count > 30 ? 1.5 : 3) {
                         ForEach(strip) { m in
                             RoundedRectangle(cornerRadius: strip.count > 30 ? 0.5 : 2)
-                                .fill(covered.contains(m) ? Theme.accent.opacity(0.75) : (missing.contains(m) ? Theme.caution.opacity(0.8) : Color.primary.opacity(0.10)))
+                                .fill(covered.contains(m) ? Theme.accent.opacity(0.75) : (missingSet.contains(m) ? Theme.caution.opacity(0.8) : Color.primary.opacity(0.10)))
                                 .frame(height: 9)
-                                .help(m.title + (covered.contains(m) ? "" : (missing.contains(m) ? ": a statement seems to be missing" : ": no charges, so no statement")))
+                                .help(m.title + (covered.contains(m) ? "" : (missingSet.contains(m) ? ": a statement seems to be missing" : ": no charges, so no statement")))
                         }
                     }
                 }
-                let quiet = strip.filter { !covered.contains($0) }.count
                 if missing.isEmpty {
                     // An empty month on a card that isn't used every month is just a month it wasn't used:
                     // banks issue no statement then. Only a hole the app thinks is real gets a warning.
@@ -330,9 +352,11 @@ struct OriginalPeekSheet: View {
             }
         }
         .frame(minWidth: 760, idealWidth: 960, maxWidth: 1400, minHeight: 560, idealHeight: 860, maxHeight: 1400)
-        .task {
+        .task(id: peek.entryID) {
             guard let entry else { looked = true; return }
-            found = OriginalChooser.best(for: entry, among: store.sourceCandidates(for: entry), store: store)
+            let picked = await OriginalChooser.bestAsync(for: entry, among: store.sourceCandidates(for: entry), store: store)
+            guard !Task.isCancelled else { return }
+            found = picked
             looked = true
         }
     }
@@ -341,18 +365,30 @@ struct OriginalPeekSheet: View {
 /// When a charge isn't tied to one file, picks the statement it shows up in most convincingly.
 @MainActor
 enum OriginalChooser {
+    nonisolated private static func choose(target: SourceLocator.Target, checks: [(source: SourceFile, url: URL)]) -> SourceFile? {
+        var best: (SourceFile, Double)?
+        for item in checks {
+            if Task.isCancelled { return nil }
+            var score = -1.0
+            if item.source.isPDF, let doc = PDFDocument(url: item.url) { score = SourceLocator.locate(target, in: doc)?.score ?? -1 }
+            else if !item.source.isPicture, let sheet = SourceLocator.sheet(at: item.url, ext: item.source.ext) { score = SourceLocator.locate(target, in: sheet)?.score ?? -1 }
+            if best == nil || score > best!.1 { best = (item.source, score) }
+        }
+        return best?.0
+    }
+
     static func best(for entry: LedgerEntry, among candidates: [SourceFile], store: BudgetStore) -> SourceFile? {
         guard candidates.count > 1 else { return candidates.first }
         let target = SourceLocator.Target(entry)
-        var best: (SourceFile, Double)?
-        for source in candidates.prefix(6) {
-            let url = store.sourceURL(source)
-            var score = -1.0
-            if source.isPDF, let doc = PDFDocument(url: url) { score = SourceLocator.locate(target, in: doc)?.score ?? -1 }
-            else if !source.isPicture, let sheet = SourceLocator.sheet(at: url, ext: source.ext) { score = SourceLocator.locate(target, in: sheet)?.score ?? -1 }
-            if best == nil || score > best!.1 { best = (source, score) }
-        }
-        return best?.0
+        let checks = candidates.prefix(6).map { (source: $0, url: store.sourceURL($0)) }
+        return choose(target: target, checks: checks)
+    }
+
+    static func bestAsync(for entry: LedgerEntry, among candidates: [SourceFile], store: BudgetStore) async -> SourceFile? {
+        guard candidates.count > 1 else { return candidates.first }
+        let target = SourceLocator.Target(entry)
+        let checks = candidates.prefix(6).map { (source: $0, url: store.sourceURL($0)) }
+        return await Task.detached(priority: .userInitiated) { choose(target: target, checks: checks) }.value
     }
 }
 
@@ -407,7 +443,7 @@ struct OriginalViewer: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Theme.paper)
-        .task(id: entry?.id) { await load() }
+        .task(id: "\(source.id)|\(entry?.id.uuidString ?? "")") { await load() }
     }
 
     private var header: some View {
@@ -499,36 +535,55 @@ struct OriginalViewer: View {
     private func load() async {
         let url = store.sourceURL(source)
         let target = entry.map(SourceLocator.Target.init)
+        let isPDF = source.isPDF, isPicture = source.isPicture, ext = source.ext
         finding = target == nil ? .none : .looking
-        if source.isPDF {
-            guard let doc = PDFDocument(url: url) else { content = .unreadable; finding = .none; return }
-            let hit = target.flatMap { SourceLocator.locate($0, in: doc) }
-            content = .pdf(doc, hit)
-            if let hit {
-                let place = doc.pageCount > 1 ? "page \(hit.pageIndex + 1) of \(doc.pageCount)" : "this page"
+        scanPage = nil
+        if isPDF {
+            let loaded: (doc: PDFDocument, hit: SourceLocator.PDFHit?)? = await Task.detached(priority: .userInitiated) {
+                guard let doc = PDFDocument(url: url) else { return nil }
+                let hit = target.flatMap { SourceLocator.locate($0, in: doc) }
+                return (doc, hit)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let loaded else { content = .unreadable; finding = .none; return }
+            content = .pdf(loaded.doc, loaded.hit)
+            if let hit = loaded.hit {
+                let place = loaded.doc.pageCount > 1 ? "page \(hit.pageIndex + 1) of \(loaded.doc.pageCount)" : "this page"
                 finding = hit.isSure ? .sure("Found on \(place)") : .close("Closest match, on \(place)")
             } else if let target {
                 // No text to search: the statement is a scan. Read the pictures of its pages.
                 finding = .looking
                 if let (index, _) = await Self.findInScan(target, url: url) {
+                    guard !Task.isCancelled else { return }
                     scanPage = index
                     finding = .close("It's on page \(index + 1). This statement is a scan, so the line itself can't be marked.")
-                } else { finding = .notFound }
+                } else {
+                    guard !Task.isCancelled else { return }
+                    finding = .notFound
+                }
             }
-        } else if source.isPicture {
-            guard let image = NSImage(contentsOf: url) else { content = .unreadable; finding = .none; return }
+        } else if isPicture {
+            let image: NSImage? = await Task.detached(priority: .userInitiated) { NSImage(contentsOf: url) }.value
+            guard !Task.isCancelled else { return }
+            guard let image else { content = .unreadable; finding = .none; return }
             content = .picture(image, nil)
             if let target, let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                let hit = await Task.detached { SourceLocator.locate(target, in: cg) }.value
+                let hit = await Task.detached(priority: .userInitiated) { SourceLocator.locate(target, in: cg) }.value
+                guard !Task.isCancelled else { return }
                 content = .picture(image, hit)
                 finding = hit.map { $0.isSure ? .sure("Found in the picture") : .close("Closest match in the picture") } ?? .notFound
             }
         } else {
-            guard let sheet = SourceLocator.sheet(at: url, ext: source.ext) else { content = .unreadable; finding = .none; return }
-            let hit = target.flatMap { SourceLocator.locate($0, in: sheet) }
-            content = .sheet(sheet, hit)
+            let loaded: (sheet: SourceLocator.Sheet, hit: SourceLocator.RowHit?)? = await Task.detached(priority: .userInitiated) {
+                guard let sheet = SourceLocator.sheet(at: url, ext: ext) else { return nil }
+                let hit = target.flatMap { SourceLocator.locate($0, in: sheet) }
+                return (sheet, hit)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let loaded else { content = .unreadable; finding = .none; return }
+            content = .sheet(loaded.sheet, loaded.hit)
             if target != nil {
-                finding = hit.map { $0.isSure ? .sure("Found on row \($0.row + 1) of \(sheet.rows.count)") : .close("Closest match, row \($0.row + 1)") } ?? .notFound
+                finding = loaded.hit.map { $0.isSure ? .sure("Found on row \($0.row + 1) of \(loaded.sheet.rows.count)") : .close("Closest match, row \($0.row + 1)") } ?? .notFound
             }
         }
         pulse += 1
@@ -593,9 +648,16 @@ struct PDFPane: NSViewRepresentable {
         if view.document !== document { view.document = document }
         guard context.coordinator.lastPulse != pulse else { return }
         context.coordinator.lastPulse = pulse
+        let coordinator = context.coordinator
+        let expectedPulse = pulse
         guard let hit, let page = document.page(at: hit.pageIndex) else {
             view.highlightedSelections = nil
-            if let index = self.page, let page = document.page(at: index) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { view.go(to: page) } }
+            if let index = self.page, let page = document.page(at: index) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    guard view.document === document, coordinator.lastPulse == expectedPulse else { return }
+                    view.go(to: page)
+                }
+            }
             return
         }
         Self.mark(hit)
@@ -604,10 +666,14 @@ struct PDFPane: NSViewRepresentable {
         // the way Find does.
         let box = hit.amount.bounds(for: page)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            guard view.document === document, coordinator.lastPulse == expectedPulse else { return }
             let room = max(120, view.bounds.height / view.scaleFactor * 0.38)
             view.go(to: box.insetBy(dx: 0, dy: -room), on: page)
             view.setCurrentSelection(hit.amount, animate: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { view.clearSelection() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                guard view.document === document, coordinator.lastPulse == expectedPulse else { return }
+                view.clearSelection()
+            }
         }
     }
 
@@ -691,8 +757,10 @@ struct TablePane: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let table = scroll.documentView as? NSTableView else { return }
         let c = context.coordinator
-        if c.sheet.header != sheet.header || c.sheet.rows.count != sheet.rows.count {
-            c.sheet = sheet
+        let columnsChanged = c.sheet.header != sheet.header || c.sheet.rows.count != sheet.rows.count
+        let sheetChanged = columnsChanged || c.sheet.rows != sheet.rows
+        c.sheet = sheet
+        if columnsChanged {
             for column in table.tableColumns { table.removeTableColumn(column) }
             let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
             for (index, title) in sheet.header.enumerated() {
@@ -708,7 +776,7 @@ struct TablePane: NSViewRepresentable {
             }
         }
         c.hit = hit
-        guard c.lastPulse != pulse else { return }
+        guard c.lastPulse != pulse || sheetChanged else { return }
         c.lastPulse = pulse
         table.reloadData()
         guard let hit, hit.row < sheet.rows.count else { return }

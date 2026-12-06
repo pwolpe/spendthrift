@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// Precomputed per-story totals and category strip, cached per library revision.
+private struct StorySummary {
+    let total: Double
+    let count: Int
+    let parts: [(color: Color, amount: Double)]
+    let dates: String
+}
+
+private extension BudgetStore {
+    func storySummaries() -> [UUID: StorySummary] {
+        cached("story-summaries") {
+            var out: [UUID: StorySummary] = [:]
+            for story in stories {
+                let txns = transactions(in: story)
+                let total = txns.reduce(0) { $0 + $1.amount }
+                let byCategory = Dictionary(grouping: txns, by: \.category)
+                    .map { (category: $0.key, total: $0.value.reduce(0) { $0 + $1.amount }) }
+                    .filter { $0.total > 0 }
+                    .sorted { $0.total > $1.total }
+                out[story.id] = StorySummary(total: total, count: txns.count,
+                                             parts: byCategory.map { ($0.category.color, $0.total) },
+                                             dates: StoryCard.dates(story))
+            }
+            return out
+        }
+    }
+}
+
 /// Trips and events the app noticed without being told: a flight, a week of charges somewhere
 /// else, a flight home. Which charges belong is the model's call; every total is added up here.
 struct StoriesView: View {
@@ -17,13 +45,14 @@ struct StoriesView: View {
 
     private var content: some View {
         let stories = store.stories
+        let summaries = store.storySummaries()
         return VStack(alignment: .leading, spacing: 22) {
             HStack(alignment: .center, spacing: 16) {
                 Vignette(name: "notrips", size: 80)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Trips & Events")
                         .font(.system(size: 30, weight: .bold, design: .serif))
-                    Text(subtitle(stories))
+                    Text(subtitle(stories, summaries: summaries))
                         .font(.title3)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -49,7 +78,7 @@ struct StoriesView: View {
                 let byYear = Dictionary(grouping: stories) { String($0.start.prefix(4)) }
                 ForEach(byYear.keys.sorted(by: >), id: \.self) { year in
                     let list = (byYear[year] ?? []).sorted { $0.start > $1.start }
-                    let total = list.reduce(0.0) { sum, story in sum + store.transactions(in: story).reduce(0) { $0 + $1.amount } }
+                    let total = list.reduce(0.0) { $0 + (summaries[$1.id]?.total ?? 0) }
                     HStack(alignment: .firstTextBaseline) {
                         Text(year).font(.system(size: 22, weight: .bold, design: .serif))
                         Text("\(Self.tally(list)) · \(Money.format(total, cents: false))")
@@ -72,9 +101,9 @@ struct StoriesView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func subtitle(_ stories: [Story]) -> String {
+    private func subtitle(_ stories: [Story], summaries: [UUID: StorySummary]) -> String {
         guard !stories.isEmpty else { return "The trips and events in your spending, noticed for you." }
-        let total = stories.reduce(0.0) { sum, story in sum + store.transactions(in: story).reduce(0) { $0 + $1.amount } }
+        let total = stories.reduce(0.0) { $0 + (summaries[$1.id]?.total ?? 0) }
         return Self.tally(stories) + ", \(Money.format(total, cents: false)) in all."
     }
 
@@ -125,12 +154,11 @@ struct StoryCard: View {
     }
 
     var body: some View {
-        let txns = store.transactions(in: story)
-        let total = txns.reduce(0) { $0 + $1.amount }
-        let byCategory = Dictionary(grouping: txns, by: \.category)
-            .map { (category: $0.key, total: $0.value.reduce(0) { $0 + $1.amount }) }
-            .filter { $0.total > 0 }
-            .sorted { $0.total > $1.total }
+        let summary = store.storySummaries()[story.id]
+        let total = summary?.total ?? 0
+        let count = summary?.count ?? 0
+        let parts = summary?.parts ?? []
+        let dates = summary?.dates ?? Self.dates(story)
         Card(padding: compact ? 16 : 20) {
             VStack(alignment: .leading, spacing: compact ? 10 : 14) {
                 HStack(alignment: .top, spacing: 12) {
@@ -152,7 +180,7 @@ struct StoryCard: View {
                                     .accessibilityLabel("Rename")
                             }
                         }
-                        Text(Self.dates(story))
+                        Text(dates)
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -161,7 +189,7 @@ struct StoryCard: View {
                         Text(Money.format(total, cents: false))
                             .font(.system(size: compact ? 20 : 26, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                        Text(txns.count == 1 ? "1 charge" : "\(txns.count) charges")
+                        Text(count == 1 ? "1 charge" : "\(count) charges")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -173,8 +201,8 @@ struct StoryCard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2, reservesSpace: true)
                 }
-                if !byCategory.isEmpty, total > 0 {
-                    CategoryStrip(parts: byCategory.map { ($0.category.color, $0.total) })
+                if !parts.isEmpty, total > 0 {
+                    CategoryStrip(parts: parts)
                         .frame(height: 8)
                 }
             }

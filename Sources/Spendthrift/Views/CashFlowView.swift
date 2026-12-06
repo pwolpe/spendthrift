@@ -205,7 +205,13 @@ struct CashFlowContent: View {
     }
 
     private func open(_ category: Category) {
-        store.showCharges(TransactionFilter(category: category, month: nil))
+        if data.months.count == 1, let month = data.months.first {
+            store.showCharges(TransactionFilter(category: category, month: month))
+        } else {
+            let months = Set(data.months)
+            let ids = Set(store.transactions.filter { $0.category == category && months.contains($0.month) }.map(\.id))
+            store.showCharges(TransactionFilter(ids: ids, title: "\(category.displayName) · \(data.title)"))
+        }
     }
     private func openPlace(_ key: String) {
         store.showPlace(key: key)

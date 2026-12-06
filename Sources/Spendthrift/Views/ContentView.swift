@@ -441,14 +441,18 @@ struct ImportReceipt: View {
         .shadow(color: .black.opacity(0.28), radius: 18, y: 6)
         .onHover { pointed = $0 }
         .task {
-            // Printed a line at a time.
-            for count in 1...max(reveal.lines.count, 1) {
-                try? await Task.sleep(for: .milliseconds(count == 1 ? 350 : 280))
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { printed = count }
+            do {
+                // Printed a line at a time.
+                for count in 1...max(reveal.lines.count, 1) {
+                    try await Task.sleep(for: .milliseconds(count == 1 ? 350 : 280))
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { printed = count }
+                }
+                // Left up to be read; taken down after a minute if the pointer is elsewhere.
+                try await Task.sleep(for: .seconds(60))
+                while pointed { try await Task.sleep(for: .seconds(2)) }
+            } catch {
+                return
             }
-            // Left up to be read; taken down after a minute if the pointer is elsewhere.
-            try? await Task.sleep(for: .seconds(60))
-            while pointed { try? await Task.sleep(for: .seconds(2)) }
             guard !Task.isCancelled, store.importReveal?.id == reveal.id else { return }
             withAnimation(.easeIn(duration: 0.3)) { store.importReveal = nil }
         }

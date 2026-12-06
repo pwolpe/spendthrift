@@ -42,6 +42,7 @@ struct PlacesView: View {
         var visits = 0
         var last = Date.distantPast
         var first = Date.distantFuture
+        var squeezedName = ""
         /// The name and every way statements spell it, squeezed to letters and digits for matching.
         var haystack = ""
     }
@@ -51,38 +52,44 @@ struct PlacesView: View {
         String(text.lowercased().folding(options: .diacriticInsensitive, locale: nil).filter { $0.isLetter || $0.isNumber })
     }
 
-    private func places() -> [Place] {
-        let latest = store.months.last ?? Month(date: .now)
-        let from: Month? = switch store.placeSpan {
-        case .all: nil
-        case .year: Month(year: latest.year, month: 1)
-        case .last12: latest.adding(-11)
-        }
-        var byName: [String: Place] = [:]
-        var spellings: [String: Set<String>] = [:]
-        for t in store.transactions where !t.isTransfer {
-            if let from, t.month < from { continue }
-            var place = byName[t.merchant] ?? Place(name: t.merchant, category: t.category)
-            place.total += t.amount
-            place.visits += 1
-            place.last = max(place.last, t.date)
-            place.first = min(place.first, t.date)
-            byName[t.merchant] = place
-            spellings[t.merchant, default: []].insert(t.description)
-        }
-        let query = Self.squeeze(store.placeSearch)
-        var list = byName.values.map { place -> Place in
-            var p = place
-            p.haystack = Self.squeeze(place.name) + " " + (spellings[place.name] ?? []).map(Self.squeeze).joined(separator: " ")
-            return p
-        }
-        if !query.isEmpty { list = list.filter { $0.haystack.contains(query) } }
-        // A name that starts with what was typed comes first; then the most money.
-        return list.sorted { a, b in
-            if !query.isEmpty {
-                let (pa, pb) = (Self.squeeze(a.name).hasPrefix(query), Self.squeeze(b.name).hasPrefix(query))
-                if pa != pb { return pa }
+    private func allPlacesInSpan() -> [Place] {
+        store.cached("places|\(store.placeSpan.rawValue)") {
+            let latest = store.months.last ?? Month(date: .now)
+            let from: Month? = switch store.placeSpan {
+            case .all: nil
+            case .year: Month(year: latest.year, month: 1)
+            case .last12: latest.adding(-11)
             }
+            var byName: [String: Place] = [:]
+            var spellings: [String: Set<String>] = [:]
+            for t in store.transactions where !t.isTransfer {
+                if let from, t.month < from { continue }
+                var place = byName[t.merchant] ?? Place(name: t.merchant, category: t.category)
+                place.total += t.amount
+                place.visits += 1
+                place.last = max(place.last, t.date)
+                place.first = min(place.first, t.date)
+                byName[t.merchant] = place
+                spellings[t.merchant, default: []].insert(t.description)
+            }
+            return byName.values.map { place -> Place in
+                var p = place
+                let squeezed = Self.squeeze(place.name)
+                p.squeezedName = squeezed
+                p.haystack = squeezed + " " + (spellings[place.name] ?? []).map(Self.squeeze).joined(separator: " ")
+                return p
+            }
+            .sorted { abs($0.total) > abs($1.total) }
+        }
+    }
+
+    private func places(query: String) -> [Place] {
+        let base = allPlacesInSpan()
+        guard !query.isEmpty else { return base }
+        // A name that starts with what was typed comes first; then the most money.
+        return base.filter { $0.haystack.contains(query) }.sorted { a, b in
+            let (pa, pb) = (a.squeezedName.hasPrefix(query), b.squeezedName.hasPrefix(query))
+            if pa != pb { return pa }
             return abs(a.total) > abs(b.total)
         }
     }
@@ -94,13 +101,14 @@ struct PlacesView: View {
     }
 
     private func rows(_ places: ArraySlice<Place>) -> some View {
-        Card(padding: 8) {
+        let sketches = store.payeeSketches()
+        return Card(padding: 8) {
             LazyVStack(spacing: 0) {
                 ForEach(Array(places.enumerated()), id: \.element.id) { index, p in
                     if index > 0 { Divider().padding(.leading, 56) }
                     // What kind of payee it is, in a few words, when the dates say; else simply when.
                     PayeeLine(name: p.name, category: p.category,
-                              detail: "\(p.category.displayName) · \(p.visits == 1 ? "once" : "\(p.visits) times") · \(store.payeeSketches()[p.name] ?? Self.when(p))",
+                              detail: "\(p.category.displayName) · \(p.visits == 1 ? "once" : "\(p.visits) times") · \(sketches[p.name] ?? Self.when(p))",
                               amount: abs(p.total), iconSize: 36,
                               amountFont: Theme.mono(14, .semibold), amountColor: p.total < 0 ? Theme.good : .primary,
                               help: "Open \(p.name): every charge, by month") { store.showPlace(p.name) }
@@ -111,9 +119,9 @@ struct PlacesView: View {
 
     var body: some View {
         @Bindable var store = store
-        let list = places()
         let finding = !store.placeSearch.trimmingCharacters(in: .whitespaces).isEmpty
         let query = Self.squeeze(store.placeSearch)
+        let list = places(query: query)
         MaybeScroll(scrolls: scrolls) {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -141,8 +149,8 @@ struct PlacesView: View {
                 } else {
                     // A name that matches is the answer. A payee found only by how a statement spells it
                     // ("amzn.com/bill" for "bill") is listed after, and kept out of the sum.
-                    let named = finding ? list.filter { Self.squeeze($0.name).contains(query) } : list
-                    let spelled = finding ? list.filter { !Self.squeeze($0.name).contains(query) } : []
+                    let named = finding ? list.filter { $0.squeezedName.contains(query) } : list
+                    let spelled = finding ? list.filter { !$0.squeezedName.contains(query) } : []
                     let counted = named.isEmpty ? spelled : named
                     if finding {
                         let visits = counted.reduce(0) { $0 + $1.visits }

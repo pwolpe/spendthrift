@@ -29,6 +29,7 @@ struct ImportSheet: View {
     }
 
     var body: some View {
+        let previewRows = preview
         VStack(alignment: .leading, spacing: 22) {
             HStack(spacing: 14) {
                 Image(systemName: "building.columns.fill")
@@ -77,7 +78,7 @@ struct ImportSheet: View {
                         .buttonStyle(.borderless)
                         .disabled(mapping?.amountColumn == nil)
                     }
-                    previewTable
+                    previewTable(previewRows)
                     Text("Purchases should show as money spent. Payments and refunds show in green.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -105,7 +106,7 @@ struct ImportSheet: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
-                .disabled(mapping == nil || preview.isEmpty || (target == nil && name.trimmingCharacters(in: .whitespaces).isEmpty))
+                .disabled(mapping == nil || previewRows.isEmpty || (target == nil && name.trimmingCharacters(in: .whitespaces).isEmpty))
             }
             .controlSize(.large)
         }
@@ -113,9 +114,9 @@ struct ImportSheet: View {
         .frame(width: 600)
     }
 
-    private var previewTable: some View {
+    private func previewTable(_ rows: [CanonicalRow]) -> some View {
         VStack(spacing: 0) {
-            ForEach(Array(preview.enumerated()), id: \.offset) { i, row in
+            ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
                 HStack {
                     Text(DateParsing.parse(row.date, format: "yyyy-MM-dd")?.formatted(date: .abbreviated, time: .omitted) ?? row.date)
                         .foregroundStyle(.secondary)
@@ -131,9 +132,9 @@ struct ImportSheet: View {
                 .monospacedDigit()
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                if i < preview.count - 1 { Divider() }
+                if i < rows.count - 1 { Divider() }
             }
-            if preview.isEmpty {
+            if rows.isEmpty {
                 Text("No charges found with these columns.")
                     .foregroundStyle(.secondary)
                     .padding(12)

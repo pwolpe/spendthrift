@@ -28,7 +28,7 @@ struct WelcomeView: View {
             KeyEntry()
 
             // The app runs on the models, so the key comes first.
-            if CloudAI.hasKeyOrIsTest { dropZone }
+            if CloudStatus.shared.hasKey || ProcessInfo.processInfo.environment["SPENDTHRIFT_NO_CLOUD"] != nil { dropZone }
 
             DownloadsBanner()
                 .frame(maxWidth: 560)

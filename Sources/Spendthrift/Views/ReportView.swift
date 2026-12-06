@@ -92,8 +92,8 @@ struct ReportData {
             let start = end.adding(-11)
             inPeriod = { $0 >= start && $0 <= end }
         }
-        let txns = all.filter { inPeriod(Month(date: $0.date)) }
-        let monthList = Array(Set(txns.map { Month(date: $0.date) })).sorted()
+        let txns = all.filter { inPeriod($0.month) }
+        let monthList = Array(Set(txns.map(\.month))).sorted()
         months = monthList
 
         let spending = txns.filter(\.countsAsSpending)
@@ -101,7 +101,7 @@ struct ReportData {
         refunds = spending.filter { $0.amount < 0 }.reduce(0) { $0 - $1.amount }
         purchaseCount = spending.filter { $0.amount > 0 }.count
         let income = txns.filter(\.isIncome)
-        moneyIn = income.reduce(0) { $0 + abs($1.amount) }
+        moneyIn = income.reduce(0) { $0 - $1.amount }
         transfers = txns.filter { $0.isTransfer && !$0.isIncome }.reduce(0) { $0 + abs($1.amount) }
 
         // Categories, with a per-month series for the sparkline.
@@ -111,7 +111,7 @@ struct ReportData {
         for (category, list) in byCategory {
             let sum = list.reduce(0) { $0 + $1.amount }
             guard sum > 0.005 else { continue }
-            let perMonth = Dictionary(grouping: list) { Month(date: $0.date) }
+            let perMonth = Dictionary(grouping: list, by: \.month)
             let series = monthList.map { m in max(0, (perMonth[m] ?? []).reduce(0) { $0 + $1.amount }) }
             lines.append(CategoryLine(category: category, total: sum, share: sum / total, monthly: series))
         }
@@ -123,6 +123,7 @@ struct ReportData {
         barGroups = named + (lines.count > 5 ? [Self.otherGroup] : [])
         var bars: [MonthBar] = []
         var totals: [Month: Double] = [:]
+        for t in spending { totals[t.month, default: 0] += t.amount }
         for (i, m) in monthList.enumerated() {
             var other = 0.0
             for line in lines {
@@ -134,7 +135,7 @@ struct ReportData {
                 }
             }
             if lines.count > 5 { bars.append(MonthBar(month: m, group: Self.otherGroup, total: other)) }
-            totals[m] = spending.filter { Month(date: $0.date) == m }.reduce(0) { $0 + $1.amount }
+            if totals[m] == nil { totals[m] = 0 }
         }
         self.bars = bars
         monthTotals = totals
@@ -162,7 +163,7 @@ struct ReportData {
 
         var sources: [Source] = []
         for (name, list) in Dictionary(grouping: income, by: \.merchant) {
-            sources.append(Source(name: name, total: list.reduce(0) { $0 + abs($1.amount) }))
+            sources.append(Source(name: name, total: list.reduce(0) { $0 - $1.amount }))
         }
         incomeSources = sources.sorted { $0.total > $1.total }
 
@@ -219,7 +220,13 @@ struct ReportContent: View {
 
     private func open(_ category: Category) {
         if category == .unsorted { store.go(to: .review); return }
-        store.go(to: .transactions) { store.transactionFilter = TransactionFilter(category: category, month: data.months.count == 1 ? data.months.first : nil) }
+        if data.months.count == 1, let month = data.months.first {
+            store.go(to: .transactions) { store.transactionFilter = TransactionFilter(category: category, month: month) }
+        } else {
+            let months = Set(data.months)
+            let ids = Set(store.transactions.filter { $0.category == category && months.contains($0.month) }.map(\.id))
+            store.go(to: .transactions) { store.transactionFilter = TransactionFilter(ids: ids, title: "\(category.displayName) · \(data.period.title)") }
+        }
     }
 
     private var hero: some View {

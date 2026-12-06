@@ -48,8 +48,8 @@ extension BudgetStore {
     /// statements arrive, and never over a choice the person made. Nothing leaves the Mac.
     func learnCardProducts() async {
         let sources = library.sources ?? []
-        var asked: [(index: Int, issuer: String, files: [URL], fees: [Double], words: String, count: Int)] = []
-        for (index, account) in library.accounts.enumerated() where Self.isCard(account) && account.productByHand != true {
+        var asked: [(id: UUID, issuer: String, files: [URL], fees: [Double], words: String, count: Int)] = []
+        for account in library.accounts where Self.isCard(account) && account.productByHand != true {
             let mine = sources.filter { $0.accountID == account.id }
             // Look when it has never been looked at, when it could not be told and more statements have
             // come since, or when the name on file is one the catalogue no longer has.
@@ -63,7 +63,7 @@ extension BudgetStore {
                 if entry.amount > 0, CardEngine.annualFee(entry.description).isFee { fees.append(entry.amount) }
                 if entry.amount < 0, let credit = CardEngine.benefitName(entry.description) { words.insert(credit) }
             }
-            asked.append((index, issuer, Array(pdfs), fees, words.joined(separator: " "), mine.count))
+            asked.append((account.id, issuer, Array(pdfs), fees, words.joined(separator: " "), mine.count))
         }
         guard !asked.isEmpty else { return }
         let jobs = asked.map { (files: $0.files, issuer: $0.issuer, fees: $0.fees, words: $0.words) }
@@ -75,10 +75,12 @@ extension BudgetStore {
                 return (CardCatalog.find(issuer: job.issuer, statementText: text, fees: job.fees, lineWords: job.words)?.title, !text.isEmpty || job.files.isEmpty)
             }
         }.value
-        for (ask, answer) in zip(asked, found) where library.accounts.indices.contains(ask.index) && library.accounts[ask.index].productByHand != true {
-            library.accounts[ask.index].product = answer.title ?? ""
+        for (ask, answer) in zip(asked, found) {
+            guard let index = library.accounts.firstIndex(where: { $0.id == ask.id }),
+                  library.accounts[index].productByHand != true else { continue }
+            library.accounts[index].product = answer.title ?? ""
             // A statement that could not be opened is not a look: try again next time.
-            if answer.title != nil || answer.read { library.accounts[ask.index].productLooked = ask.count }
+            if answer.title != nil || answer.read { library.accounts[index].productLooked = ask.count }
         }
         readsChecked += 1
         savedOnly()
@@ -742,6 +744,15 @@ struct StatementStrip: View {
             let latest = Month(isoDay: newest.lastDate ?? "") ?? Month(date: fallbackEnd)
             let months = (0..<12).reversed().map { latest.adding(-$0) }
             let missing = Set(store.missingStatements.first { $0.accountID == account }?.months ?? [])
+            let byMonth: [Month: SourceFile] = {
+                var covered: [Month: SourceFile] = [:]
+                var exact: [Month: SourceFile] = [:]
+                for s in all {
+                    if let last = s.lastDate.flatMap(Month.init(isoDay:)), exact[last] == nil { exact[last] = s }
+                    for m in s.monthsCovered where covered[m] == nil { covered[m] = s }
+                }
+                return covered.merging(exact) { _, e in e }
+            }()
             Card {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .firstTextBaseline) {
@@ -752,7 +763,7 @@ struct StatementStrip: View {
                     }
                     HStack(alignment: .bottom, spacing: 8) {
                         ForEach(months) { month in
-                            let sheet = all.first { ($0.lastDate.flatMap { Month(isoDay: $0) }) == month } ?? all.first { $0.monthsCovered.contains(month) }
+                            let sheet = byMonth[month]
                             Sheet(month: month, source: sheet, missing: sheet == nil && missing.contains(month))
                         }
                         Spacer(minLength: 0)

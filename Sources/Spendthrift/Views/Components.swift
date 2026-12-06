@@ -335,25 +335,35 @@ struct TonyFigure: View {
 struct SpotArt: View {
     let name: String
     var height: CGFloat = 200
-    @State private var picture: NSImage?
+    @State private var picture: (key: String, image: NSImage)?
 
     @MainActor private static var cache: [String: NSImage] = [:]
+    @MainActor private static var urlCache: [String: URL?] = [:]
 
-    private static func url(_ name: String) -> URL? {
-        if let url = Bundle.main.resourceURL?.appendingPathComponent("Art/\(name).jpg"), FileManager.default.fileExists(atPath: url.path) { return url }
-        let dev = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Resources/Art/\(name).jpg")
-        return FileManager.default.fileExists(atPath: dev.path) ? dev : nil
+    @MainActor fileprivate static func url(_ name: String) -> URL? {
+        if let hit = urlCache[name] { return hit }
+        let resolved: URL? = {
+            if let url = Bundle.main.resourceURL?.appendingPathComponent("Art/\(name).jpg"), FileManager.default.fileExists(atPath: url.path) { return url }
+            let dev = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().appendingPathComponent("Resources/Art/\(name).jpg")
+            return FileManager.default.fileExists(atPath: dev.path) ? dev : nil
+        }()
+        urlCache[name] = resolved
+        return resolved
     }
+
+    @MainActor fileprivate static func cached(_ key: String) -> NSImage? { cache[key] }
+    @MainActor fileprivate static func store(_ image: NSImage, for key: String) { cache[key] = image }
 
     /// The picture at the size it will be drawn, straight away. For callers that cannot wait
     /// (a rendered snapshot, a PDF); pages use the view, which never holds up the main thread.
     @MainActor static func image(_ name: String, height: CGFloat = 200) -> NSImage? {
         let pixels = Decoding.pixels(for: height)
-        if let hit = cache["\(name)@\(pixels)"] { return hit }
+        let key = "\(name)@\(pixels)"
+        if let hit = cache[key] { return hit }
         guard let url = url(name), let small = Decoding.thumbnail(at: url, maxPixel: pixels) else { return nil }
         let image = NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height))
-        cache["\(name)@\(pixels)"] = image
+        cache[key] = image
         return image
     }
 
@@ -363,11 +373,13 @@ struct SpotArt: View {
             // read on another thread and fade in. Decoding a picture is the slowest thing on the opening page.
             let aspect = Decoding.aspect(of: url) ?? 4.0 / 3.0
             let pixels = Decoding.pixels(for: height)
+            let key = "\(name)@\(pixels)"
+            let shown = (picture?.key == key ? picture?.image : nil) ?? Self.cache[key]
+                ?? (ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil ? Self.image(name, height: height) : nil)
             ZStack {
                 // (In a rendered snapshot nothing is drawn or awaited, so the picture is read on the spot.)
-                if Boot.shared.drawn, let picture = picture ?? Self.cache["\(name)@\(pixels)"]
-                    ?? (ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil ? Self.image(name, height: height) : nil) {
-                    Image(nsImage: picture)
+                if Boot.shared.drawn, let shown {
+                    Image(nsImage: shown)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .clipShape(.rect(cornerRadius: height * 0.11, style: .continuous))
@@ -377,12 +389,16 @@ struct SpotArt: View {
             }
             .frame(width: height * aspect, height: height)
             .accessibilityHidden(true)
-            .task(id: "\(name)@\(pixels)") {
-                guard Self.cache["\(name)@\(pixels)"] == nil else { return }
-                guard let small = await Task.detached(priority: .userInitiated, operation: { Decoding.thumbnail(at: url, maxPixel: pixels) }).value else { return }
+            .task(id: key) {
+                if let hit = Self.cache[key] {
+                    if picture?.key != key { picture = (key, hit) }
+                    return
+                }
+                guard let small = await Task.detached(priority: .userInitiated, operation: { Decoding.thumbnail(at: url, maxPixel: pixels) }).value,
+                      !Task.isCancelled else { return }
                 let image = NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height))
-                Self.cache["\(name)@\(pixels)"] = image
-                withAnimation(.easeOut(duration: 0.2)) { picture = image }
+                Self.cache[key] = image
+                withAnimation(.easeOut(duration: 0.2)) { picture = (key, image) }
             }
         } else {
             TonyFigure(height: height)
@@ -392,15 +408,27 @@ struct SpotArt: View {
 
 /// Reading pictures without making the window wait.
 enum Decoding {
+    private static let aspectLock = NSLock()
+    nonisolated(unsafe) private static var aspectCache: [URL: CGFloat?] = [:]
+
     /// Sharp on a Retina screen, in steps of 100 so a few sizes share one copy.
     nonisolated static func pixels(for height: CGFloat) -> Int { Int((height * 2 * 1.6 / 100).rounded(.up)) * 100 }
 
     /// Width over height, from the file's header alone (nothing is decoded).
     nonisolated static func aspect(of url: URL) -> CGFloat? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? CGFloat, let height = properties[kCGImagePropertyPixelHeight] as? CGFloat, height > 0 else { return nil }
-        return width / height
+        aspectLock.lock()
+        if let hit = aspectCache[url] { aspectLock.unlock(); return hit }
+        aspectLock.unlock()
+        let ratio: CGFloat? = {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? CGFloat, let height = properties[kCGImagePropertyPixelHeight] as? CGFloat, height > 0 else { return nil }
+            return width / height
+        }()
+        aspectLock.lock()
+        aspectCache[url] = ratio
+        aspectLock.unlock()
+        return ratio
     }
 
     /// The picture, decoded, no larger than it will be shown. Safe to call from any thread.
@@ -519,17 +547,39 @@ struct EditableName: View {
 struct Vignette: View {
     let name: String
     var size: CGFloat = 76
+    @State private var picture: (key: String, image: NSImage)?
 
     var body: some View {
-        if let image = SpotArt.image(name) {
-            Image(nsImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: size, height: size)
-                .clipShape(.rect(cornerRadius: size * 0.24, style: .continuous))
-                .overlay { RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75) }
-                .shadow(color: .black.opacity(0.10), radius: size / 12, y: size / 30)
-                .accessibilityHidden(true)
+        if let url = SpotArt.url(name) {
+            let pixels = Decoding.pixels(for: size)
+            let key = "\(name)@\(pixels)"
+            let shown = (picture?.key == key ? picture?.image : nil) ?? SpotArt.cached(key)
+                ?? (ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil ? SpotArt.image(name, height: size) : nil)
+            ZStack {
+                if let shown {
+                    Image(nsImage: shown)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: size, height: size)
+            .background(Theme.sheet)
+            .clipShape(.rect(cornerRadius: size * 0.24, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75) }
+            .shadow(color: .black.opacity(0.10), radius: size / 12, y: size / 30)
+            .accessibilityHidden(true)
+            .task(id: key) {
+                if let hit = SpotArt.cached(key) {
+                    if picture?.key != key { picture = (key, hit) }
+                    return
+                }
+                guard let small = await Task.detached(priority: .userInitiated, operation: { Decoding.thumbnail(at: url, maxPixel: pixels) }).value,
+                      !Task.isCancelled else { return }
+                let image = NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height))
+                SpotArt.store(image, for: key)
+                withAnimation(.easeOut(duration: 0.15)) { picture = (key, image) }
+            }
         } else {
             TonyAvatar(size: size)
         }
@@ -681,10 +731,7 @@ private struct DownloadRow: View {
     @Environment(BudgetStore.self) private var store
     let url: URL
     let prominent: Bool
-
-    private var modified: Date? {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-    }
+    @State private var modified: Date?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -717,6 +764,14 @@ private struct DownloadRow: View {
             } else {
                 Button("Add") { store.importFiles([url]) }.buttonStyle(.bordered)
             }
+        }
+        .task(id: url) {
+            let target = url
+            let date = await Task.detached(priority: .utility) {
+                (try? target.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            }.value
+            guard !Task.isCancelled else { return }
+            modified = date
         }
     }
 }

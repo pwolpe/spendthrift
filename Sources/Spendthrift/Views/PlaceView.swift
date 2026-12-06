@@ -1,6 +1,18 @@
 import SwiftUI
 import Charts
 
+/// Holds the unsaved note draft without making `PlaceView` redraw on every keystroke.
+@MainActor
+private final class PlaceNoteDraft {
+    var owner = ""
+    var text = ""
+
+    func flush(in store: BudgetStore) {
+        guard !owner.isEmpty else { return }
+        store.setNote(text, forPlace: owner)
+    }
+}
+
 /// Everything ever spent at one place. A place is a name: however many ways a business is
 /// spelled on statements ("WESTSIDE MKT #12", "TST* WESTSIDE MARKET"), once those lines carry
 /// the same tidy name they are one place here. Reached by double-clicking any charge.
@@ -9,12 +21,9 @@ struct PlaceView: View {
     let name: String
     /// False when rendered for a test snapshot.
     var scrolls = true
-    @State private var draft = ""
-    @State private var note = ""
+    @State private var noteDraft = PlaceNoteDraft()
     /// The statement spelling being made into a payee of its own, while its editor is open.
     @State private var separating: String?
-    /// Whether the picker for combining this payee with another is open.
-    @State private var combining = false
 
     private var charges: [Transaction] {
         store.charges(at: name)
@@ -25,9 +34,9 @@ struct PlaceView: View {
         MaybeScroll(scrolls: scrolls) {
             VStack(alignment: .leading, spacing: 20) {
                 if let first = all.first {
-                    header(all, first)
+                    PlaceHeader(name: name, all: all, first: first, flushNote: { noteDraft.flush(in: store) })
                     orderLink(all)
-                    noteField
+                    PlaceNoteField(name: name, draft: noteDraft)
                     tiles(all)
                     facts(all)
                     trips(all)
@@ -43,8 +52,6 @@ struct PlaceView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle(name)
-        .onAppear { draft = name }
-        .onChange(of: name) { draft = name }
     }
 
     /// For a shop whose order history is on file: how many of these charges have their items, and the way to them.
@@ -64,69 +71,6 @@ struct PlaceView: View {
             .padding(12)
             .background(Theme.accent.opacity(0.07), in: .rect(cornerRadius: 12, style: .continuous))
         }
-    }
-
-    private func header(_ all: [Transaction], _ first: Transaction) -> some View {
-        let keys = Set(all.map(\.merchantKey))
-        return HStack(alignment: .center, spacing: 16) {
-            MerchantIcon(name: name, category: first.category, size: 64)
-            VStack(alignment: .leading, spacing: 6) {
-                EditableName(text: $draft, font: .system(size: 30, weight: .bold, design: .serif),
-                             help: "Rename this payee. Give two payees the same name and they become one.",
-                             commit: { rename(keys) }, cancel: { draft = name })
-                HStack(spacing: 10) {
-                    CategoryPill(category: first.isUnknown ? nil : first.category) { category in
-                        for key in keys { store.setCategory(category, forPlace: key) }
-                    }
-                    // Need or choice, as judged; one click says otherwise, and that is then final.
-                    if first.countsAsSpending {
-                        let chosen = store.isOptional(payee: keys, category: first.category)
-                        Menu(chosen ? "A Choice" : "A Need") {
-                            Button("A choice: could be trimmed") { store.setOptional(true, payee: keys) }
-                            Button("A need: keeps the household running") { store.setOptional(false, payee: keys) }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("Whether spending here counts as chosen (it then shows under Where to trim) or needed. Change it if the app has it wrong.")
-                    }
-                    Button("Same Payee As…") { combining = true }
-                        .buttonStyle(.borderless)
-                        .help("Combine this payee with any other one: search by name or by how a statement writes it")
-                        .popover(isPresented: $combining, arrowEdge: .bottom) {
-                            SamePayeePicker(name: name) { combining = false }
-                        }
-                }
-            }
-            Spacer()
-        }
-    }
-
-    /// Anything worth remembering about the place. Never required.
-    private var noteField: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "text.bubble").foregroundStyle(.secondary).padding(.top, 3)
-            VStack(alignment: .leading, spacing: 4) {
-                TextField("Add a note about this payee (optional)", text: $note, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...4)
-                    .onSubmit { store.setNote(note, forPlace: name) }
-                Text("Who it's for, why, whether it's ending. I use notes when sorting, answering questions and estimating what's coming.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-        }
-        .padding(12)
-        .background(Color.primary.opacity(0.04), in: .rect(cornerRadius: 12, style: .continuous))
-        .onAppear { note = store.note(forPlace: name) }
-        .onChange(of: name) { old, new in store.setNote(note, forPlace: old); note = store.note(forPlace: new) }
-        .onDisappear { store.setNote(note, forPlace: name) }
-    }
-
-    private func rename(_ keys: Set<String>) {
-        let new = draft.trimmingCharacters(in: .whitespaces)
-        guard !new.isEmpty, new != name else { return }
-        for key in keys { store.renamePlace(key, to: new) }
-        store.placeRenamed(to: new)
     }
 
     /// A few things worth knowing about this payee, each a sentence built from sums.
@@ -164,7 +108,7 @@ struct PlaceView: View {
 
     /// The trips and events this payee was part of, each a way into that trip.
     @ViewBuilder private func trips(_ all: [Transaction]) -> some View {
-        let touched = store.stories(touching: all)
+        let touched = store.cached("place-trips|\(name)") { store.stories(touching: all) }
         if !touched.isEmpty {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
@@ -240,14 +184,16 @@ struct PlaceView: View {
     private func monthly(_ all: [Transaction]) -> some View {
         // Money spent rises from the line and money given back hangs below it, each in the month it
         // happened: a refund is seen, where a single net bar would hide it (or show it as spending).
-        let received = all.reduce(0) { $0 + $1.amount } < 0
-        let bars = Dictionary(grouping: all, by: \.month)
-            .map { month, charges in
-                let net = charges.reduce(0) { $0 + $1.amount }
-                let spent = charges.filter { $0.amount > 0 }.reduce(0) { $0 + $1.amount }
-                return received ? MonthBars.Bar(month: month, total: abs(net)) : MonthBars.Bar(month: month, total: spent, back: spent - net)
-            }
-            .sorted { $0.month < $1.month }
+        let bars: [MonthBars.Bar] = store.cached("place-monthly|\(name)") {
+            let received = all.reduce(0) { $0 + $1.amount } < 0
+            return Dictionary(grouping: all, by: \.month)
+                .map { month, charges in
+                    let net = charges.reduce(0) { $0 + $1.amount }
+                    let spent = charges.filter { $0.amount > 0 }.reduce(0) { $0 + $1.amount }
+                    return received ? MonthBars.Bar(month: month, total: abs(net)) : MonthBars.Bar(month: month, total: spent, back: spent - net)
+                }
+                .sorted { $0.month < $1.month }
+        }
         let refunds = bars.contains { $0.back > 0.005 }
         return Card {
             VStack(alignment: .leading, spacing: 14) {
@@ -262,9 +208,11 @@ struct PlaceView: View {
     /// The different ways this place is written on statements, so it's clear what was gathered here.
     @ViewBuilder
     private func spellings(_ all: [Transaction]) -> some View {
-        let groups = Dictionary(grouping: all) { MerchantResolver.spelling($0.description) }
-            .map { (text: $0.key, charges: $0.value) }
-            .sorted { ($0.charges.count, $1.text) > ($1.charges.count, $0.text) }
+        let groups: [(text: String, charges: [Transaction])] = store.cached("place-spellings|\(name)") {
+            Dictionary(grouping: all) { MerchantResolver.spelling($0.description) }
+                .map { (text: $0.key, charges: $0.value) }
+                .sorted { ($0.charges.count, $1.text) > ($1.charges.count, $0.text) }
+        }
         if groups.count > 1 {
             Card {
                 VStack(alignment: .leading, spacing: 10) {
@@ -297,7 +245,8 @@ struct PlaceView: View {
     }
 
     private func list(_ all: [Transaction]) -> some View {
-        Card {
+        let accountLabels = Dictionary(uniqueKeysWithValues: Set(all.map(\.accountID)).map { ($0, store.accountLabel($0)) })
+        return Card {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     SectionHeader(title: Self.heading(all))
@@ -307,32 +256,127 @@ struct PlaceView: View {
                     }
                 }
                 .padding(.bottom, 8)
-                ForEach(Array(all.enumerated()), id: \.element.id) { i, t in
-                    HStack(spacing: 12) {
-                        Text(t.date.formatted(.dateTime.month(.abbreviated).day().year()))
-                            .monospacedDigit()
-                            .frame(width: 110, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 1) {
-                            LinkText(text: store.accountLabel(t.accountID), help: "Open \(store.accountLabel(t.accountID))") {
-                                store.showAccount(t.accountID)
-                            }
-                            if let trip = store.story(containing: t.id) {
-                                Button { store.showCharges(TransactionFilter(storyID: trip.id)) } label: {
-                                    Label(trip.name, systemImage: "airplane.departure").font(.caption).foregroundStyle(Theme.accent)
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(all.enumerated()), id: \.element.id) { i, t in
+                        let label = accountLabels[t.accountID] ?? "Account"
+                        HStack(spacing: 12) {
+                            Text(t.date.formatted(.dateTime.month(.abbreviated).day().year()))
+                                .monospacedDigit()
+                                .frame(width: 110, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 1) {
+                                LinkText(text: label, help: "Open \(label)") {
+                                    store.showAccount(t.accountID)
                                 }
-                                .buttonStyle(.plain)
-                                .help("Open \(trip.name)")
+                                if let trip = store.story(containing: t.id) {
+                                    Button { store.showCharges(TransactionFilter(storyID: trip.id)) } label: {
+                                        Label(trip.name, systemImage: "airplane.departure").font(.caption).foregroundStyle(Theme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Open \(trip.name)")
+                                }
                             }
+                            Spacer()
+                            AmountText(transaction: t).monospacedDigit()
+                            OriginalButton(id: t.id)
                         }
-                        Spacer()
-                        AmountText(transaction: t).monospacedDigit()
-                        OriginalButton(id: t.id)
+                        .padding(.vertical, 7)
+                        if i < all.count - 1 { Divider() }
                     }
-                    .padding(.vertical, 7)
-                    if i < all.count - 1 { Divider() }
                 }
             }
         }
+    }
+}
+
+private struct PlaceHeader: View {
+    private var store: BudgetStore { .shared }
+    let name: String
+    let all: [Transaction]
+    let first: Transaction
+    let flushNote: () -> Void
+    @State private var draft = ""
+    @State private var combining = false
+
+    var body: some View {
+        let keys = Set(all.map(\.merchantKey))
+        HStack(alignment: .center, spacing: 16) {
+            MerchantIcon(name: name, category: first.category, size: 64)
+            VStack(alignment: .leading, spacing: 6) {
+                EditableName(text: $draft, font: .system(size: 30, weight: .bold, design: .serif),
+                             help: "Rename this payee. Give two payees the same name and they become one.",
+                             commit: { rename(keys) }, cancel: { draft = name })
+                HStack(spacing: 10) {
+                    CategoryPill(category: first.isUnknown ? nil : first.category) { category in
+                        for key in keys { store.setCategory(category, forPlace: key) }
+                    }
+                    // Need or choice, as judged; one click says otherwise, and that is then final.
+                    if first.countsAsSpending {
+                        let chosen = store.isOptional(payee: keys, category: first.category)
+                        Menu(chosen ? "A Choice" : "A Need") {
+                            Button("A choice: could be trimmed") { store.setOptional(true, payee: keys) }
+                            Button("A need: keeps the household running") { store.setOptional(false, payee: keys) }
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Whether spending here counts as chosen (it then shows under Where to trim) or needed. Change it if the app has it wrong.")
+                    }
+                    Button("Same Payee As…") { flushNote(); combining = true }
+                        .buttonStyle(.borderless)
+                        .help("Combine this payee with any other one: search by name or by how a statement writes it")
+                        .popover(isPresented: $combining, arrowEdge: .bottom) {
+                            SamePayeePicker(name: name) { combining = false }
+                        }
+                }
+            }
+            Spacer()
+        }
+        .onAppear { draft = name }
+        .onChange(of: name) { draft = name }
+    }
+
+    private func rename(_ keys: Set<String>) {
+        let new = draft.trimmingCharacters(in: .whitespaces)
+        guard !new.isEmpty, new != name else { return }
+        flushNote()
+        for key in keys { store.renamePlace(key, to: new) }
+        store.placeRenamed(to: new)
+    }
+}
+
+private struct PlaceNoteField: View {
+    private var store: BudgetStore { .shared }
+    let name: String
+    let draft: PlaceNoteDraft
+    @State private var note = ""
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "text.bubble").foregroundStyle(.secondary).padding(.top, 3)
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Add a note about this payee (optional)", text: $note, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...4)
+                    .onSubmit { store.setNote(note, forPlace: name) }
+                Text("Who it's for, why, whether it's ending. I use notes when sorting, answering questions and estimating what's coming.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(12)
+        .background(Color.primary.opacity(0.04), in: .rect(cornerRadius: 12, style: .continuous))
+        .onAppear {
+            note = store.note(forPlace: name)
+            draft.owner = name
+            draft.text = note
+        }
+        .onChange(of: note) { draft.text = note }
+        .onChange(of: name) { old, new in
+            store.setNote(note, forPlace: old)
+            note = store.note(forPlace: new)
+            draft.owner = new
+            draft.text = note
+        }
+        .onDisappear { store.setNote(note, forPlace: name) }
     }
 }
 
@@ -397,24 +441,26 @@ struct ChargesView: View {
                     Card {
                         VStack(alignment: .leading, spacing: 0) {
                             SectionHeader(title: "Every charge").padding(.bottom, 8)
-                            ForEach(Array(all.prefix(400).enumerated()), id: \.element.id) { i, t in
-                                HStack(spacing: 12) {
-                                    Button { store.showPlace(t.merchant) } label: {
-                                        HStack(spacing: 12) {
-                                            Text(t.date.formatted(.dateTime.month(.abbreviated).day().year()))
-                                                .monospacedDigit().foregroundStyle(.secondary)
-                                                .frame(width: 110, alignment: .leading)
-                                            Text(t.merchant).lineLimit(1)
-                                            Spacer()
-                                            AmountText(transaction: t).monospacedDigit()
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(all.prefix(400).enumerated()), id: \.element.id) { i, t in
+                                    HStack(spacing: 12) {
+                                        Button { store.showPlace(t.merchant) } label: {
+                                            HStack(spacing: 12) {
+                                                Text(t.date.formatted(.dateTime.month(.abbreviated).day().year()))
+                                                    .monospacedDigit().foregroundStyle(.secondary)
+                                                    .frame(width: 110, alignment: .leading)
+                                                Text(t.merchant).lineLimit(1)
+                                                Spacer()
+                                                AmountText(transaction: t).monospacedDigit()
+                                            }
+                                            .padding(.vertical, 6)
+                                            .contentShape(Rectangle())
                                         }
-                                        .padding(.vertical, 6)
-                                        .contentShape(Rectangle())
+                                        .buttonStyle(.plain)
+                                        OriginalButton(id: t.id)
                                     }
-                                    .buttonStyle(.plain)
-                                    OriginalButton(id: t.id)
+                                    if i < min(all.count, 400) - 1 { Divider() }
                                 }
-                                if i < min(all.count, 400) - 1 { Divider() }
                             }
                             if all.count > 400 {
                                 Button("See All \(all.count) in Transactions") {

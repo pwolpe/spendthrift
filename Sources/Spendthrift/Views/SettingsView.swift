@@ -6,6 +6,7 @@ struct SettingsView: View {
     @State private var status = CloudStatus.shared
     @State private var key = ""
     @State private var readsStatements = CloudAI.readsStatements
+    @State private var looksUpPlaces = WebLookup.isOn
     @State private var addsAutomatically = BudgetStore.addsDownloadsAutomatically
     @State private var testing = false
     @State private var message: (text: String, good: Bool)?
@@ -61,7 +62,8 @@ struct SettingsView: View {
                 Section("How it's used") {
                     Toggle("Read statements the app can't read by itself", isOn: $readsStatements)
                         .onChange(of: readsStatements) { CloudAI.readsStatements = readsStatements }
-                    Toggle("Look up unfamiliar payees on the web", isOn: Binding(get: { WebLookup.isOn }, set: { WebLookup.isOn = $0 }))
+                    Toggle("Look up unfamiliar payees on the web", isOn: $looksUpPlaces)
+                        .onChange(of: looksUpPlaces) { WebLookup.isOn = looksUpPlaces }
                         .help("Sends the statement text for payees the model couldn't identify to a web search. About 3 cents a payee, the biggest 40 per import.")
                     Button("Test Connection") { Task { await test(announce: true) } }
                         .disabled(testing)

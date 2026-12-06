@@ -45,7 +45,6 @@ struct OrderItemsList: View {
 /// A closer look at charges the statements only name; the rest of the app works the same without it.
 struct OrdersView: View {
     private var store: BudgetStore { .shared }
-    @State private var open: String? = PageMemory.shared.ordersOpen
     @State private var read: String?
     /// False when rendered for a test snapshot.
     var scrolls = true
@@ -113,7 +112,7 @@ struct OrdersView: View {
                                               : "The order history on file has nothing here. Step to another stretch, or choose All Time.",
                              art: "nothing")
                 } else if store.orderOnly != nil {
-                    listing(list)
+                    OrderListingView(list: list, scrolls: scrolls, cacheKey: listCacheKey)
                 } else {
                     if plain, let memory = OrderHabits.onThisDay(store.bought(), today: Date()) { OnThisDayCard(memory: memory) }
                     if plain { shortVersion(list) }
@@ -126,9 +125,9 @@ struct OrdersView: View {
                     ring(everything)
                     trend(list)
                     if !finding { favourites(list) }
-                    listing(list)
+                    OrderListingView(list: list, scrolls: scrolls, cacheKey: listCacheKey)
                     // The bookkeeping comes last, under the things themselves.
-                    if plain { tieOut() }
+                    if plain { tieOut(stretch: everything) }
                 }
             }
             .padding(28)
@@ -137,15 +136,20 @@ struct OrdersView: View {
         }
         .navigationTitle("Amazon")
         .navigationSubtitle(store.orderOnly == nil ? scopeTitle : "One order")
-        .onChange(of: open) { PageMemory.shared.ordersOpen = open }
+    }
+
+    private var listCacheKey: String {
+        "\(store.orderScope)|\(store.orderWho ?? "-")|\(store.orderKind ?? "-")|\(store.orderSearch)|\(store.orderOnly ?? "-")"
     }
 
     // MARK: The stretch and the person
 
     private var controls: some View {
         @Bindable var store = store
-        let months = Array(Set(store.orderRows.map(\.month))).sorted()
-        let years = Array(Set(months.map(\.year))).sorted()
+        let (months, years) = store.cached("order-controls") { () -> ([Month], [Int]) in
+            let ms = Array(Set(store.orderRows.map(\.month))).sorted()
+            return (ms, Array(Set(ms.map(\.year))).sorted())
+        }
         let kind = Binding<Int>(
             get: { switch store.orderScope { case .all: 0; case .year: 1; case .month: 2 } },
             set: { new in
@@ -238,6 +242,7 @@ struct OrdersView: View {
             guard scrolls else { return }
             read = nil
             let text = await store.orderRead(key: key, basis: basis, facts: facts(list))
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.3)) { read = text }
         }
     }
@@ -268,10 +273,12 @@ struct OrdersView: View {
     /// Where the money went, by the kind of thing bought. Click a slice or a line to see only that kind;
     /// click it again to see everything.
     private func ring(_ list: [Row]) -> some View {
-        let totals = Dictionary(grouping: list, by: \.kind)
-            .map { (kind: $0.key, cents: $0.value.reduce(0) { $0 + $1.net }) }
-            .filter { $0.cents > 0 }
-            .sorted { ($0.cents, $1.kind) > ($1.cents, $0.kind) }
+        let totals: [(kind: String, cents: Int)] = store.cached("order-ring|\(store.orderScope)|\(store.orderWho ?? "-")|\(store.orderSearch)") {
+            Dictionary(grouping: list, by: \.kind)
+                .map { (kind: $0.key, cents: $0.value.reduce(0) { $0 + $1.net }) }
+                .filter { $0.cents > 0 }
+                .sorted { ($0.cents, $1.kind) > ($1.cents, $0.kind) }
+        }
         let sum = max(1, totals.reduce(0) { $0 + $1.cents })
         let drawn = totals.filter { $0.cents * 250 >= sum }
         let chosen = store.orderKind
@@ -408,8 +415,8 @@ struct OrdersView: View {
 
     /// What keeps coming back, and what cost the most: the two questions people ask of an order history.
     @ViewBuilder private func favourites(_ list: [Row]) -> some View {
-        let again = Self.repeats(list).prefix(6)
-        let biggest = list.sorted { $0.net > $1.net }.prefix(6)
+        let again = store.cached("order-repeats|\(listCacheKey)") { Array(Self.repeats(list).prefix(6)) }
+        let biggest = store.cached("order-biggest|\(listCacheKey)") { Array(list.sorted { $0.net > $1.net }.prefix(6)) }
         // A stretch that reaches the present gets the clock (what is due next); an older one, the plain count.
         let current = store.orderKind == nil && (store.orderCoverage.through.map { inStretch(Month(date: $0)) } ?? false)
         let habits = current ? store.orderHabits(by: store.orderWho) : []
@@ -460,9 +467,20 @@ struct OrdersView: View {
 
     /// Order totals and card charges are two sets of books. This says, without fuss, how far they
     /// agree for the stretch on screen and what the gap is made of; it narrows as more history is added.
-    @ViewBuilder private func tieOut() -> some View {
-        let charges = store.orderChargesInStretch()
-        if !charges.isEmpty {
+    private struct TieOutSummary {
+        let chargeCount: Int
+        let total: Double
+        let openIDs: Set<UUID>
+        let openCount: Int
+        let openTotal: Double
+        let share: Int
+        let note: String
+    }
+
+    @ViewBuilder private func tieOut(stretch: [Row]) -> some View {
+        let summary: TieOutSummary? = store.cached("order-tieout|\(store.orderScope)") {
+            let charges = store.orderChargesInStretch()
+            guard !charges.isEmpty else { return nil }
             let total = charges.reduce(0) { $0 + $1.amount }
             let open = charges.filter { !$0.itemized }
             let openTotal = open.reduce(0) { $0 + $1.amount }
@@ -470,38 +488,48 @@ struct OrdersView: View {
             let newer = open.filter { $0.date > through }
             let share = total > 0 ? Int(((total - openTotal) / total * 100).rounded()) : 0
             let firstCharge = store.orderChargeList.map(\.date).min() ?? ""
-            let stretch = rows(ignoringCategory: true)
-            let unpaid = Dictionary(grouping: stretch, by: \.item.orderID).filter { !$0.value.contains { $0.charge != nil } }
-            let early = unpaid.filter { ($0.value.map { DateParsing.iso.string(from: $0.date) }.max() ?? "") < firstCharge }.count
             let lastCharge = store.orderChargeList.map(\.date).max() ?? ""
-            let late = unpaid.filter { ($0.value.map { DateParsing.iso.string(from: $0.date) }.min() ?? "") > lastCharge }.count
+            let unpaid = Dictionary(grouping: stretch, by: \.item.orderID).filter { !$0.value.contains { $0.charge != nil } }
+            var early = 0, late = 0
+            for rows in unpaid.values {
+                let maxDay = rows.map { DateParsing.iso.string(from: $0.date) }.max() ?? ""
+                let minDay = rows.map { DateParsing.iso.string(from: $0.date) }.min() ?? ""
+                if maxDay < firstCharge { early += 1 }
+                if minDay > lastCharge { late += 1 }
+            }
+            let note = Self.gapNote(newer: newer.count, open: open.count, inStore: open.filter { $0.shop == .groceries }.count,
+                                    unpaid: unpaid.count, early: early, late: late)
+            return TieOutSummary(chargeCount: charges.count, total: total, openIDs: Set(open.map(\.id)),
+                                 openCount: open.count, openTotal: openTotal, share: share, note: note)
+        }
+        if let s = summary {
             Card(padding: 16) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline) {
                         Text("HOW THIS TIES TO YOUR CARDS").font(Theme.mono(10.5, .bold)).tracking(1.2).foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(share)% of the dollars tie").font(.callout.weight(.medium)).foregroundStyle(share >= 95 ? Theme.good : .primary)
+                        Text("\(s.share)% of the dollars tie").font(.callout.weight(.medium)).foregroundStyle(s.share >= 95 ? Theme.good : .primary)
                     }
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.primary.opacity(0.08))
-                            Capsule().fill(Theme.inkFill.gradient).frame(width: max(4, geo.size.width * CGFloat(share) / 100))
+                            Capsule().fill(Theme.inkFill.gradient).frame(width: max(4, geo.size.width * CGFloat(s.share) / 100))
                         }
                     }
                     .frame(height: 7)
-                    ReceiptLine(value: Money.format(total)) { Text("\(charges.count.formatted()) card charges from these shops, \(scopeTitle.lowercased())").font(.callout) }
-                    ReceiptLine(value: Money.format(total - openTotal)) { Text("\((charges.count - open.count).formatted()) of them matched to an order, item by item").font(.callout) }
-                    if !open.isEmpty {
-                        ReceiptLine(value: Money.format(openTotal)) {
+                    ReceiptLine(value: Money.format(s.total)) { Text("\(s.chargeCount.formatted()) card charges from these shops, \(scopeTitle.lowercased())").font(.callout) }
+                    ReceiptLine(value: Money.format(s.total - s.openTotal)) { Text("\((s.chargeCount - s.openCount).formatted()) of them matched to an order, item by item").font(.callout) }
+                    if s.openCount > 0 {
+                        ReceiptLine(value: Money.format(s.openTotal)) {
                             Button {
-                                store.showCharges(TransactionFilter(ids: Set(open.map(\.id)), title: "Amazon charges with no order behind them"))
+                                store.showCharges(TransactionFilter(ids: s.openIDs, title: "Amazon charges with no order behind them"))
                             } label: {
-                                (Text("\(open.count.formatted()) not matched") + Text("  See them").foregroundStyle(Theme.accent)).font(.callout)
+                                (Text("\(s.openCount.formatted()) not matched") + Text("  See them").foregroundStyle(Theme.accent)).font(.callout)
                             }
                             .buttonStyle(.plain).help("List the card charges no order explains")
                         }
                     }
-                    Text(Self.gapNote(newer: newer.count, open: open.count, inStore: open.filter { $0.shop == .groceries }.count, unpaid: unpaid.count, early: early, late: late))
+                    Text(s.note)
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -529,52 +557,6 @@ struct OrdersView: View {
         return parts.joined(separator: " ")
     }
 
-    // MARK: The orders themselves
-
-    @ViewBuilder private func listing(_ list: [Row]) -> some View {
-        let limit = scrolls ? 250 : 12
-        // Looking for a thing, or at one kind of thing: the items themselves. Otherwise, the orders they came in.
-        let byItem = store.orderOnly == nil && (store.orderKind != nil || !store.orderSearch.trimmingCharacters(in: .whitespaces).isEmpty)
-        if let kind = store.orderKind, store.orderOnly == nil {
-            Button { withAnimation(.snappy(duration: 0.2)) { store.orderKind = nil } } label: {
-                Label("Only \(kind)", systemImage: "xmark.circle.fill").font(.callout)
-            }
-            .buttonStyle(.bordered).help("Show everything again")
-        }
-        if !byItem {
-
-            let orders = Self.orders(list)
-            Card(padding: 8) {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(orders.prefix(limit).enumerated()), id: \.element.id) { index, order in
-                        if index > 0 { Divider().padding(.leading, 14) }
-                        OrderRowView(order: order, isOpen: open == order.id || store.orderOnly == order.id) {
-                            withAnimation(.snappy(duration: 0.2)) { open = open == order.id ? nil : order.id }
-                        }
-                    }
-                }
-            }
-            if orders.count > limit { more(orders.count, limit, "orders") }
-        } else {
-            Card(padding: 8) {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(list.reversed().prefix(limit).enumerated()), id: \.element.id) { index, row in
-                        if index > 0 { Divider().padding(.leading, 14) }
-                        ItemRowView(row: row, isOpen: open == "item\(row.id)") {
-                            withAnimation(.snappy(duration: 0.2)) { open = open == "item\(row.id)" ? nil : "item\(row.id)" }
-                        }
-                    }
-                }
-            }
-            if list.count > limit { more(list.count, limit, "items") }
-        }
-    }
-
-    private func more(_ count: Int, _ limit: Int, _ what: String) -> some View {
-        Text("Showing the latest \(limit) of \(count.formatted()) \(what). Narrow the stretch or type a word to reach the rest.")
-            .font(.callout).foregroundStyle(.secondary)
-    }
-
     /// The rows gathered into their orders, newest first.
     static func orders(_ list: [Row]) -> [Order] {
         var found: [String: Order] = [:]
@@ -588,6 +570,61 @@ struct OrdersView: View {
             return order
         }
         .sorted { ($0.date, $0.id) > ($1.date, $1.id) }
+    }
+}
+
+/// Isolated listing view owning `open` state so expanding an order row doesn't re-evaluate the whole OrdersView.
+private struct OrderListingView: View {
+    private var store: BudgetStore { .shared }
+    let list: [OrdersView.Row]
+    let scrolls: Bool
+    let cacheKey: String
+    @State private var open: String? = PageMemory.shared.ordersOpen
+
+    var body: some View {
+        let limit = scrolls ? 250 : 12
+        // Looking for a thing, or at one kind of thing: the items themselves. Otherwise, the orders they came in.
+        let byItem = store.orderOnly == nil && (store.orderKind != nil || !store.orderSearch.trimmingCharacters(in: .whitespaces).isEmpty)
+        VStack(alignment: .leading, spacing: 18) {
+            if let kind = store.orderKind, store.orderOnly == nil {
+                Button { withAnimation(.snappy(duration: 0.2)) { store.orderKind = nil } } label: {
+                    Label("Only \(kind)", systemImage: "xmark.circle.fill").font(.callout)
+                }
+                .buttonStyle(.bordered).help("Show everything again")
+            }
+            if !byItem {
+                let orders = store.cached("order-groups|\(cacheKey)") { OrdersView.orders(list) }
+                Card(padding: 8) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(orders.prefix(limit).enumerated()), id: \.element.id) { index, order in
+                            if index > 0 { Divider().padding(.leading, 14) }
+                            OrderRowView(order: order, isOpen: open == order.id || store.orderOnly == order.id) {
+                                withAnimation(.snappy(duration: 0.2)) { open = open == order.id ? nil : order.id }
+                            }
+                        }
+                    }
+                }
+                if orders.count > limit { more(orders.count, limit, "orders") }
+            } else {
+                Card(padding: 8) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(list.reversed().prefix(limit).enumerated()), id: \.element.id) { index, row in
+                            if index > 0 { Divider().padding(.leading, 14) }
+                            ItemRowView(row: row, isOpen: open == "item\(row.id)") {
+                                withAnimation(.snappy(duration: 0.2)) { open = open == "item\(row.id)" ? nil : "item\(row.id)" }
+                            }
+                        }
+                    }
+                }
+                if list.count > limit { more(list.count, limit, "items") }
+            }
+        }
+        .onChange(of: open) { PageMemory.shared.ordersOpen = open }
+    }
+
+    private func more(_ count: Int, _ limit: Int, _ what: String) -> some View {
+        Text("Showing the latest \(limit) of \(count.formatted()) \(what). Narrow the stretch or type a word to reach the rest.")
+            .font(.callout).foregroundStyle(.secondary)
     }
 }
 
