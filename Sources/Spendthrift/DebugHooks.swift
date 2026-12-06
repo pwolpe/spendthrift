@@ -293,7 +293,7 @@ enum DebugHooks {
                 time("money in and out, year") { _ = CashFlowData(store: store, period: period) }
                 time("money in and out, month") { _ = CashFlowData(store: store, month: month) }
                 time("year report") { _ = ReportData(store: store, period: period) }
-                time("insights for a month, first time") { store.insightCache = [:]; _ = store.insights(for: month) }
+                time("insights for a month, first time") { DerivedCache.shared.clear(); _ = store.insights(for: month) }
                 time("insights for a month, again") { _ = store.insights(for: month) }
                 time("awards for a month, again") { _ = store.awards(for: month) }
                 time("year report, again") { _ = store.report(for: period) }

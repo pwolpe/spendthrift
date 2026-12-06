@@ -14,10 +14,10 @@ final class DailyPicture {
     private(set) var isGenerating = false
     private(set) var isAIImage = false
 
-    let headshot: NSImage? = DailyPicture.photo.flatMap(NSImage.init(data:))
+    @ObservationIgnored lazy var headshot: NSImage? = DailyPicture.photo.flatMap(NSImage.init(data:))
 
-    /// Cartoon Tony, shipped with the app.
-    let cartoon: NSImage? = Bundle.main.url(forResource: "tony-cartoon", withExtension: "png").flatMap(NSImage.init(contentsOf:))
+    /// Cartoon Tony, shipped with the app (loaded only if needed as a fallback).
+    @ObservationIgnored lazy var cartoon: NSImage? = Bundle.main.url(forResource: "tony-cartoon", withExtension: "png").flatMap(NSImage.init(contentsOf:))
     /// The portrait used wherever Tony's face appears small: drawn from his photo in the same
     /// style as the app's default pictures, so the sidebar, the icon and the banner are one person.
     private let portrait: NSImage? = {

@@ -33,8 +33,8 @@ final class DerivedCache {
         return made
     }
 
-    /// How many values are being kept (for the self-test).
-    var count: Int { values.count }
+    /// Drops every kept value (used by benchmarks to time a cold pass).
+    func clear() { values.removeAll(keepingCapacity: true) }
 }
 
 /// What a page was showing when the person left it, for the pages whose state lives in a view.
@@ -78,34 +78,32 @@ extension BudgetStore {
     /// The charges that match a filter and a search, in the order of `transactions`.
     func filteredTransactions(_ f: TransactionFilter, search: String) -> [Transaction] {
         cached("txn|\(f.cacheKey)|\(search)") {
-            var list = transactions
-            if let c = f.category { list = list.filter { $0.category == c } }
-            if let m = f.month { list = list.filter { $0.month == m } }
-            if let a = f.accountID { list = list.filter { $0.accountID == a } }
-            if let k = f.merchantKey { list = list.filter { $0.merchantKey == k } }
-            if let name = f.merchant { list = list.filter { $0.merchant == name } }
-            if let s = f.storyID, let story = stories.first(where: { $0.id == s }) {
-                let ids = Set(story.entryIDs)
-                list = list.filter { ids.contains($0.id) }
-            }
-            if let ids = f.ids { list = list.filter { ids.contains($0.id) } }
-            if f.needsCheck { list = list.filter(\.needsCheck) }
-            if !search.isEmpty {
-                list = list.filter {
-                    $0.merchant.localizedCaseInsensitiveContains(search)
-                        || $0.description.localizedCaseInsensitiveContains(search)
-                        || $0.category.displayName.localizedCaseInsensitiveContains(search)
-                        || ($0.note?.localizedCaseInsensitiveContains(search) ?? false)
+            let storyIDs: Set<UUID>? = f.storyID.flatMap { s in stories.first { $0.id == s }.map { Set($0.entryIDs) } }
+            return transactions.filter { t in
+                if let c = f.category, t.category != c { return false }
+                if let m = f.month, t.month != m { return false }
+                if let a = f.accountID, t.accountID != a { return false }
+                if let k = f.merchantKey, t.merchantKey != k { return false }
+                if let name = f.merchant, t.merchant != name { return false }
+                if let sids = storyIDs, !sids.contains(t.id) { return false }
+                if let ids = f.ids, !ids.contains(t.id) { return false }
+                if f.needsCheck, !t.needsCheck { return false }
+                if !search.isEmpty {
+                    let hit = t.merchant.localizedCaseInsensitiveContains(search)
+                        || t.description.localizedCaseInsensitiveContains(search)
+                        || t.category.displayName.localizedCaseInsensitiveContains(search)
+                        || (t.note?.localizedCaseInsensitiveContains(search) ?? false)
+                    if !hit { return false }
                 }
+                return true
             }
-            return list
         }
     }
 
     /// The spending total of a filtered transaction list, kept so row selection clicks don't re-sum.
     func filteredSpent(_ f: TransactionFilter, search: String) -> Double {
         cached("txn-spent|\(f.cacheKey)|\(search)") {
-            filteredTransactions(f, search: search).filter(\.countsAsSpending).reduce(0) { $0 + $1.amount }
+            filteredTransactions(f, search: search).reduce(0) { $1.countsAsSpending ? $0 + $1.amount : $0 }
         }
     }
 
@@ -119,10 +117,12 @@ extension BudgetStore {
 
     // MARK: Payees
 
-    /// Every payee's charges, newest first, by tidy name.
+    /// Every payee's charges, newest first, by tidy name. (`transactions` is already oldest-first.)
     private var chargesByPayee: [String: [Transaction]] {
         cached("by-payee") {
-            Dictionary(grouping: transactions, by: \.merchant).mapValues { $0.sorted { $0.date > $1.date } }
+            var out: [String: [Transaction]] = [:]
+            for t in transactions.reversed() { out[t.merchant, default: []].append(t) }
+            return out
         }
     }
 
@@ -132,7 +132,9 @@ extension BudgetStore {
     /// Every charge sharing one payee key (however it is spelled), newest first.
     func charges(withKey key: String) -> [Transaction] {
         let index: [String: [Transaction]] = cached("by-key") {
-            Dictionary(grouping: transactions, by: \.merchantKey).mapValues { $0.sorted { $0.date > $1.date } }
+            var out: [String: [Transaction]] = [:]
+            for t in transactions.reversed() { out[t.merchantKey, default: []].append(t) }
+            return out
         }
         return index[key] ?? []
     }

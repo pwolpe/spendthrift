@@ -1,7 +1,4 @@
 import Foundation
-import PDFKit
-import AppKit
-import Observation
 
 // MARK: - Job 2: reading a statement the app couldn't
 

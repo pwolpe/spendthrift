@@ -1,7 +1,6 @@
 import SwiftUI
 import AppKit
 import CryptoKit
-import PDFKit
 import UniformTypeIdentifiers
 
 /// Bringing statements in, and keeping the originals so any charge can be shown where it was printed.

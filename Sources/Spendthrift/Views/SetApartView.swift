@@ -29,7 +29,6 @@ struct SetApartView: View {
     /// The year or the payee the lines below are narrowed to, for each account.
     @State private var year: [UUID: Int] = [:]
     @State private var payee: [UUID: String] = [:]
-    @State private var pointedYear: Int?
 
     var body: some View {
         let accounts = store.accounts.filter { $0.apart != nil }

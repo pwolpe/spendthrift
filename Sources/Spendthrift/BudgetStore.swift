@@ -1,9 +1,6 @@
 import SwiftUI
 import AppKit
 import Observation
-import CryptoKit
-import PDFKit
-import UniformTypeIdentifiers
 
 /// The app's single source of truth: the saved library, plus everything derived from it.
 @MainActor @Observable
@@ -27,14 +24,6 @@ final class BudgetStore {
     @ObservationIgnored private var dateCache: [String: Date] = [:]
     /// Where each transaction sits in `transactions`, made the first time something asks by id.
     @ObservationIgnored private var indexByID: [UUID: Int]?
-    // Worked out when first asked for and kept until the library next changes: pages ask for these
-    // every time they redraw.
-    @ObservationIgnored var insightCache: [Month: [Insight]] = [:]
-    @ObservationIgnored var recurringCache: [RecurringEngine.Recurring]?
-    @ObservationIgnored var awardCache: [Month: [Award]] = [:]
-    @ObservationIgnored var changeCache: [String: ChangeEngine.Explanation?] = [:]
-    @ObservationIgnored var budgetCache: [Month: BudgetEngine.Summary] = [:]
-    @ObservationIgnored var reportCache: [ReportPeriod: ReportData] = [:]
     /// Goes up by one every time the library changes and everything derived from it is rebuilt.
     /// Anything worked out from transactions can be kept alongside the revision it was made at.
     @ObservationIgnored private(set) var revision = 0
@@ -136,10 +125,7 @@ final class BudgetStore {
         didSet { UserDefaults.standard.set(payOnlyIncludesTaxes, forKey: "payOnlyIncludesTaxes") }
     }
     var ttmIncludeCurrentMonth: Bool = UserDefaults.standard.bool(forKey: "ttmIncludeCurrentMonth") {
-        didSet {
-            UserDefaults.standard.set(ttmIncludeCurrentMonth, forKey: "ttmIncludeCurrentMonth")
-            reportCache[.last12] = nil
-        }
+        didSet { UserDefaults.standard.set(ttmIncludeCurrentMonth, forKey: "ttmIncludeCurrentMonth") }
     }
     var pendingImports: [PendingImport] = []
     /// Something the person must be told at launch (e.g. data restored from a backup).
@@ -357,6 +343,10 @@ final class BudgetStore {
         var list: [Transaction] = []
         list.reserveCapacity(library.entries.count)
         var apartList: [Transaction] = []
+        var monthSet: Set<Month> = []
+        var spendingMap: [Month: [Transaction]] = [:]
+        var accountMonthCounts: [UUID: [Month: Int]] = [:]
+        var reviewBuckets: [String: (count: Int, total: Double)] = [:]
         // Oldest first. Sorting where each line goes is far cheaper than sorting the finished lines.
         let when = library.entries.map { date($0.date) }
         let order = library.entries.indices.filter { when[$0] != nil }.sorted { (when[$0]!, $0) < (when[$1]!, $1) }
@@ -369,15 +359,28 @@ final class BudgetStore {
             // A payment to a card is a plain transfer only when it ties to that card's statements;
             // otherwise the payment is the only record of the spending, and has to count.
             if tie.covered[e.id] == false { category = .uncoveredCards }
+            let month = Month(isoDay: e.date) ?? Month(date: date)
             var txn = Transaction(
-                id: e.id, date: date, month: Month(isoDay: e.date) ?? Month(date: date), description: e.description, amount: e.amount,
+                id: e.id, date: date, month: month, description: e.description, amount: e.amount,
                 merchant: info?.name ?? KeywordExtractor.displayName(for: e.description), merchantKey: e.merchantKey,
                 category: category,
                 account: accountNames[e.accountID] ?? "", accountID: e.accountID,
                 source: e.override != nil ? .user : (info?.source ?? .ai),
                 needsCheck: e.override == nil && unchecked, isOverride: e.override != nil)
             if let note = e.note, !note.isEmpty { txn.note = note }
-            if apartAccounts.contains(e.accountID) { apartList.append(txn) } else { list.append(txn) }
+            if apartAccounts.contains(e.accountID) {
+                apartList.append(txn)
+            } else {
+                list.append(txn)
+                monthSet.insert(month)
+                if txn.countsAsSpending { spendingMap[month, default: []].append(txn) }
+                accountMonthCounts[e.accountID, default: [:]][month, default: 0] += 1
+                if txn.needsCheck {
+                    var b = reviewBuckets[e.merchantKey] ?? (0, 0)
+                    b.count += 1; b.total += e.amount
+                    reviewBuckets[e.merchantKey] = b
+                }
+            }
         }
         setApart = apartList
         for issuer in coverage.keys {
@@ -393,18 +396,14 @@ final class BudgetStore {
         storyCache = nil; storyOfEntry = nil
         revision += 1
         orderChargeCache = nil
-        insightCache = [:]; recurringCache = nil; awardCache = [:]; reportCache = [:]
-        changeCache = [:]; budgetCache = [:]
-        months = Array(Set(list.map(\.month))).sorted()
-        spendingByMonth = Dictionary(grouping: list.filter(\.countsAsSpending), by: \.month)
+        months = monthSet.sorted()
+        spendingByMonth = spendingMap
 
         // Which months is each account missing? A hole in the middle of an account that's normally
         // busy, or an account that has fallen more than a month behind the others.
         var missing: [MissingStatements] = []
-        let byAccount = Dictionary(grouping: list, by: \.accountID)
         for account in library.accounts {
-            guard let txns = byAccount[account.id] else { continue }
-            var counts = Dictionary(grouping: txns, by: \.month).mapValues(\.count)
+            guard var counts = accountMonthCounts[account.id] else { continue }
             // A month a statement covers is not missing, even if nothing was bought in it.
             for key in account.statementMonths ?? [] { if let m = Month(key: key), counts[m] == nil { counts[m] = 0 } }
             let covered = counts.keys.sorted()
@@ -414,7 +413,7 @@ final class BudgetStore {
             let typical = busy.isEmpty ? 0 : busy[busy.count / 2]
             // A busy account, or a quiet one that shows up nearly every month (a card with one
             // subscription on it): either way a hole in the middle is a statement that was skipped.
-            let span = Calendar.current.dateComponents([.month], from: first.firstDay, to: last.firstDay).month.map { $0 + 1 } ?? covered.count
+            let span = (last.year - first.year) * 12 + (last.month - first.month) + 1
             if typical >= 3 || (covered.count >= 6 && Double(covered.count) / Double(max(span, 1)) >= 0.8) {
                 var m = first.adding(1)
                 while m < last { if counts[m] == nil { gaps.append(m) }; m = m.adding(1) }
@@ -428,9 +427,9 @@ final class BudgetStore {
         missingStatements = missing
 
         var items: [ReviewItem] = []
-        for (key, txns) in Dictionary(grouping: list.filter(\.needsCheck), by: \.merchantKey) {
+        for (key, bucket) in reviewBuckets {
             guard let info = library.merchants[key] else { continue }
-            items.append(ReviewItem(key: key, info: info, count: txns.count, total: txns.reduce(0) { $0 + $1.amount }))
+            items.append(ReviewItem(key: key, info: info, count: bucket.count, total: bucket.total))
         }
         reviewItems = items.sorted { abs($0.total) > abs($1.total) }
         writeCashflow()

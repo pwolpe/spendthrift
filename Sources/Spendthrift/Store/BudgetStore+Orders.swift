@@ -1,8 +1,5 @@
 import SwiftUI
-import AppKit
-import CryptoKit
 import PDFKit
-import UniformTypeIdentifiers
 
 /// What was inside the orders: an order history read, matched to card charges, and summed for the Amazon page.
 extension BudgetStore {

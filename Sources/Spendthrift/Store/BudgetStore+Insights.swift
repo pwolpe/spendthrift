@@ -1,8 +1,4 @@
 import SwiftUI
-import AppKit
-import CryptoKit
-import PDFKit
-import UniformTypeIdentifiers
 
 /// The daily picture, on-this-day memories and the month's insights.
 extension BudgetStore {
@@ -70,25 +66,19 @@ extension BudgetStore {
     }
 
     func insights(for month: Month) -> [Insight] {
-        let found = insightCache[month] ?? InsightEngine.insights(for: month, in: transactions)
-        insightCache[month] = found
+        let found: [Insight] = cached("insights|\(month.key)") { InsightEngine.insights(for: month, in: transactions) }
         return found.filter { !library.dismissedInsights.contains($0.id) }
     }
 
     /// The month's superlatives.
     func awards(for month: Month) -> [Award] {
-        if let kept = awardCache[month] { return kept }
-        let found = AwardEngine.awards(for: month, in: transactions)
-        awardCache[month] = found
-        return found
+        cached("awards|\(month.key)") { AwardEngine.awards(for: month, in: transactions) }
     }
 
     /// The year in review for one period.
     func report(for period: ReportPeriod) -> ReportData {
-        if let kept = reportCache[period] { return kept }
-        let made = ReportData(store: self, period: period)
-        reportCache[period] = made
-        return made
+        let ttmFlag = period == .last12 && ttmIncludeCurrentMonth ? "|cur" : ""
+        return cached("report|\(period.id)\(ttmFlag)") { ReportData(store: self, period: period) }
     }
 
     func dismissInsight(_ insight: Insight) {
@@ -124,10 +114,9 @@ extension BudgetStore {
     }
 
     func recurring() -> [RecurringEngine.Recurring] {
-        if let kept = recurringCache { return kept }
-        let found = transactions.last.map { RecurringEngine.find(in: transactions, asOf: $0.date) } ?? []
-        recurringCache = found
-        return found
+        cached("recurring") {
+            transactions.last.map { RecurringEngine.find(in: transactions, asOf: $0.date) } ?? []
+        }
     }
 
     /// The charges that come around every month and are still coming.

@@ -1,8 +1,4 @@
 import SwiftUI
-import AppKit
-import CryptoKit
-import PDFKit
-import UniformTypeIdentifiers
 
 /// What the analyst noticed: findings read from the charges, for the month or year on screen.
 extension BudgetStore {

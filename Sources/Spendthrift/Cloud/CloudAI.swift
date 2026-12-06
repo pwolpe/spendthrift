@@ -1,6 +1,4 @@
 import Foundation
-import PDFKit
-import AppKit
 import Observation
 
 /// The models the app runs on, reached through OpenRouter with the person's own key:

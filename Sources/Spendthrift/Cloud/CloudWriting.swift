@@ -1,7 +1,4 @@
 import Foundation
-import PDFKit
-import AppKit
-import Observation
 
 // MARK: - Job 3: a spreadsheet whose columns the app couldn't work out
 

@@ -1,7 +1,6 @@
 import Foundation
 import PDFKit
 import AppKit
-import Observation
 
 // MARK: - Reading the pictures of paid checks
 

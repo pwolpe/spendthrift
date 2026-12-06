@@ -1,8 +1,4 @@
 import SwiftUI
-import AppKit
-import CryptoKit
-import PDFKit
-import UniformTypeIdentifiers
 
 /// Changes made by hand: categories, payees, notes, and the person's own categories.
 extension BudgetStore {

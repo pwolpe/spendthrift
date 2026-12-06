@@ -184,7 +184,6 @@ struct ContentView: View {
         .task {
             store.watchDownloads()
             DebugHooks.startIfRequested()
-            TonyArt.shared.prepare()
             store.recapIfNewMonth()
             await store.catchUp()
         }
