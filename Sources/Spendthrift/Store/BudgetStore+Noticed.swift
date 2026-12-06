@@ -150,8 +150,11 @@ extension BudgetStore {
             source = isRecent(month) ? discoveries : (library.discoveriesByYear?[String(month.year)]?.items ?? [])
             inside = { $0.month == month }
         }
-        let byID = Dictionary(transactions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        return source.filter { !dismissed.contains($0.title.lowercased()) }.compactMap { item in
+        let active = source.filter { !dismissed.contains($0.title.lowercased()) }
+        guard !active.isEmpty else { return [] }
+        let needed = Set(active.flatMap(\.entryIDs))
+        let byID = Dictionary(transactions(withIDs: needed).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return active.compactMap { item in
             let charges = item.entryIDs.compactMap { byID[$0] }.filter(inside)
             return charges.isEmpty ? nil : (item, charges)
         }

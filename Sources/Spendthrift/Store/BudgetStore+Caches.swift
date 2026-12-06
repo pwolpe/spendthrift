@@ -27,7 +27,7 @@ final class DerivedCache {
             owner = who
             seenOrders = ordersStamp
         }
-        if let kept = values[key] as? T { return kept }
+        if let raw = values[key], let kept = raw as? T { return kept }
         let made = make()
         values[key] = made
         return made
@@ -71,7 +71,6 @@ extension BudgetStore {
     private var cache: DerivedCache { .shared }
 
     /// The value kept under `key` until the library next changes.
-    /// Not for a value that may be nil: a missing entry reads back as a kept nil. Keep an empty list instead.
     func cached<T>(_ key: String, make: () -> T) -> T { cache.value(key, for: self, make: make) }
 
     // MARK: Transactions page
@@ -89,6 +88,7 @@ extension BudgetStore {
                 let ids = Set(story.entryIDs)
                 list = list.filter { ids.contains($0.id) }
             }
+            if let ids = f.ids { list = list.filter { ids.contains($0.id) } }
             if f.needsCheck { list = list.filter(\.needsCheck) }
             if !search.isEmpty {
                 list = list.filter {
@@ -99,6 +99,13 @@ extension BudgetStore {
                 }
             }
             return list
+        }
+    }
+
+    /// The spending total of a filtered transaction list, kept so row selection clicks don't re-sum.
+    func filteredSpent(_ f: TransactionFilter, search: String) -> Double {
+        cached("txn-spent|\(f.cacheKey)|\(search)") {
+            filteredTransactions(f, search: search).filter(\.countsAsSpending).reduce(0) { $0 + $1.amount }
         }
     }
 
@@ -221,17 +228,19 @@ extension BudgetStore {
 
     // MARK: Accounts
 
-    /// Count, spending and dates for every account.
+    /// Count, spending and dates for every account (including accounts kept apart, for Setup metadata).
     var accountSummaries: [UUID: AccountSummary] {
         cached("account-summaries") {
             var out: [UUID: AccountSummary] = [:]
-            for t in transactions {
-                var s = out[t.accountID] ?? AccountSummary()
-                s.count += 1
-                if t.countsAsSpending { s.spent += t.amount }
-                s.range = s.range.map { min($0.lowerBound, t.date)...max($0.upperBound, t.date) } ?? t.date...t.date
-                s.months.insert(t.month)
-                out[t.accountID] = s
+            for list in [transactions, setApart] {
+                for t in list {
+                    var s = out[t.accountID] ?? AccountSummary()
+                    s.count += 1
+                    if t.countsAsSpending { s.spent += t.amount }
+                    s.range = s.range.map { min($0.lowerBound, t.date)...max($0.upperBound, t.date) } ?? t.date...t.date
+                    s.months.insert(t.month)
+                    out[t.accountID] = s
+                }
             }
             return out
         }
@@ -248,11 +257,20 @@ extension BudgetStore {
         }
     }
 
+    /// All entries grouped by source statement id, built once per revision.
+    private var entriesBySource: [String: [LedgerEntry]] {
+        cached("entries-by-source|\(library.entries.count)") {
+            var out: [String: [LedgerEntry]] = [:]
+            for e in library.entries {
+                if let id = e.sourceID { out[id, default: []].append(e) }
+            }
+            return out
+        }
+    }
+
     /// The charges read from one statement.
     func cachedEntries(in source: SourceFile) -> [LedgerEntry] {
-        cached("entries|\(source.id)|\(library.entries.count)") {
-            library.entries.filter { $0.sourceID == source.id }
-        }
+        entriesBySource[source.id] ?? []
     }
 
     // MARK: The Amazon page
@@ -285,8 +303,8 @@ extension BudgetStore {
     func orderChargesInStretch() -> [OrderCharge] {
         cached("order-charges|\(orderScope)") {
             orderChargeList.filter { charge in
-                guard let date = DateParsing.parse(charge.date, format: "yyyy-MM-dd") else { return false }
-                return orderInStretch(Month(date: date))
+                guard let month = Month(isoDay: charge.date) else { return false }
+                return orderInStretch(month)
             }
         }
     }

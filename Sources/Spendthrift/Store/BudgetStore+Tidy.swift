@@ -95,7 +95,11 @@ extension BudgetStore {
             if let i = done.firstIndex(where: { $0.kind == change.kind && $0.from == change.from && $0.otherKey == change.otherKey && change.otherKey != nil }) {
                 done[i].charges += change.charges
                 done[i].moved = (done[i].moved ?? [:]).merging(change.moved ?? [:]) { first, _ in first }
+                done[i].renamed = (done[i].renamed ?? [:]).merging(change.renamed ?? [:]) { first, _ in first }
                 done[i].morePairIDs = (done[i].morePairIDs ?? []) + [change.pairID]
+                if let sp = change.spelling, sp != done[i].spelling {
+                    done[i].moreSpellings = (done[i].moreSpellings ?? []) + [sp]
+                }
             } else { done.append(change) }
         }
         for (given, probability) in ranked {
@@ -259,7 +263,9 @@ extension BudgetStore {
                     library.entries[i].merchantKey = old
                 }
             }
-            if let spelling = change.spelling { library.spellings?[spelling] = nil }
+            for spelling in ([change.spelling].compactMap { $0 } + (change.moreSpellings ?? [])) {
+                library.spellings?[spelling] = nil
+            }
             let used = Set(library.entries.map(\.merchantKey))
             for key in emptied where !used.contains(key) { library.merchants[key] = nil }
         }
@@ -286,6 +292,7 @@ extension BudgetStore {
         guard var book = library.tidy, book.changes.contains(where: { $0.isNew ?? false }) else { return }
         for i in book.changes.indices { book.changes[i].isNew = false }
         library.tidy = book
-        changed()
+        readsChecked += 1
+        savedOnly()
     }
 }

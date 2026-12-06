@@ -5,9 +5,14 @@ extension BudgetStore {
     /// Every account with PDF statements, waiting ones first (see `StatementSchedule`).
     var statementsDue: [StatementSchedule.Due] {
         let waiting = Set(downloadCandidates.compactMap { downloadPreviews[$0]?.accountID })
-        return StatementSchedule.due(accounts: library.accounts.map { (id: $0.id, name: accountLabel($0.id)) },
-                                     closings: StatementSchedule.closings(library.sources ?? []),
-                                     inDownloads: waiting, today: Self.scheduleToday)
+        let today = Self.scheduleToday
+        let waitingKey = waiting.map(\.uuidString).sorted().joined(separator: ",")
+        let key = "statements-due|\(DateParsing.iso.string(from: today))|\(waitingKey)|\(library.sources?.count ?? 0)"
+        return cached(key) {
+            StatementSchedule.due(accounts: library.accounts.map { (id: $0.id, name: accountLabel($0.id)) },
+                                  closings: StatementSchedule.closings(library.sources ?? []),
+                                  inDownloads: waiting, today: today)
+        }
     }
 
     /// Today, or for a snapshot, the day SPENDTHRIFT_TODAY (yyyy-MM-dd) names, so a picture can show statements waiting.

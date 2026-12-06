@@ -246,9 +246,10 @@ struct TidyChange: Codable, Identifiable, Hashable {
     var otherKey: String?
     /// Combine: each payee key that was renamed, with what it was called and filed under before.
     var renamed: [String: Before]?
-    /// Separate: the charges that moved, with the key each had before; and the spelling rule added.
+    /// Separate: the charges that moved, with the key each had before; and the spelling rules added.
     var moved: [String: String]?
     var spelling: String?
+    var moreSpellings: [String]?
     /// False once the person has seen it in the list.
     var isNew: Bool? = true
     /// True once the person has said it is right. It then leaves the list; the pair stays settled.

@@ -133,7 +133,7 @@ extension BudgetStore {
     func importFilesAsync(_ dropped: [URL], automatic: Bool = false) async {
         // The app runs on the models: no statement is taken until there is a key to reach them with.
         guard CloudAI.hasKeyOrIsTest else { if !automatic { needsKey = true }; return }
-        let (urls, fromFolder, orderFiles, unpacked) = Self.expand(dropped)
+        let (urls, fromFolder, orderFiles, unpacked) = await Task.detached(priority: .userInitiated) { Self.expand(dropped) }.value
         defer { Self.removeUnpacked(unpacked, keepingThoseUsedBy: pendingImports) }
         if !orderFiles.isEmpty {
             await addOrders(from: orderFiles, quietly: automatic)
@@ -160,7 +160,7 @@ extension BudgetStore {
         }
         // Read every file first, several at a time: a statement that needs the cloud model takes
         // 10 to 40 seconds, and a year of them shouldn't queue up one behind another.
-        typealias Reading = Result<(hash: String, data: Data, outcome: StatementReader.Outcome), Error>
+        typealias Reading = Result<(hash: String, data: Data, outcome: StatementReader.Outcome, period: (start: String, end: String)?), Error>
         let readable = urls.enumerated().filter { StatementReader.extensions.contains($0.element.pathExtension.lowercased()) }
         for url in urls where !StatementReader.extensions.contains(url.pathExtension.lowercased()) {
             issues.append(ImportIssue(file: url.lastPathComponent, reason: StatementReader.adviceForUnsupported(url)))
@@ -175,9 +175,11 @@ extension BudgetStore {
                 if case .failure(PDFStatement.PDFError.locked) = reading {
                     guard !automatic, let password = askPassword(for: url) else { throw PDFStatement.PDFError.lockedAndSkipped }
                     let data = try Data(contentsOf: url)
-                    reading = .success((Self.hash(data), data, try await StatementReader.read(url, data: data, password: password)))
+                    let outcome = try await StatementReader.read(url, data: data, password: password)
+                    let period = await Task.detached(priority: .utility) { url.pathExtension.lowercased() == "pdf" ? PDFStatement.period(ofPDF: data) : nil }.value
+                    reading = .success((Self.hash(data), data, outcome, period))
                 }
-                var (hash, data, outcome) = try reading.get()
+                var (hash, data, outcome, period) = try reading.get()
                 // A statement added before the app kept originals: keep it now and point its charges
                 // at it, adding nothing. (If none of its charges are here any more, it's simply new.)
                 if relink.contains(hash), case .ready(let statement) = outcome {
@@ -185,7 +187,7 @@ extension BudgetStore {
                     if !isNew {
                         _ = add(statement.rows, to: accountID, source: hash, linkOnly: true)
                         if linkedByLastAdd > 0 {
-                            keep(data, hash: hash, url: url, accountID: accountID, rows: statement.rows, check: statement.check)
+                            keep(data, hash: hash, url: url, accountID: accountID, rows: statement.rows, check: statement.check, period: .some(period))
                             attached += 1
                             return
                         }
@@ -202,7 +204,7 @@ extension BudgetStore {
                     let (accountID, isNew) = account(for: statement.signature, name: statement.suggestedName)
                     let ids = add(statement.rows, to: accountID, source: hash)
                     skippedLines += statement.skipped
-                    keep(data, hash: hash, url: url, accountID: accountID, rows: statement.rows, check: statement.check)
+                    keep(data, hash: hash, url: url, accountID: accountID, rows: statement.rows, check: statement.check, period: .some(period))
                     if !statement.months.isEmpty, let a = library.accounts.firstIndex(where: { $0.id == accountID }) {
                         library.accounts[a].statementMonths = (library.accounts[a].statementMonths ?? []).union(statement.months)
                     }
@@ -255,10 +257,12 @@ extension BudgetStore {
                         // reading it again, and reading can mean asking the model, which costs money.
                         if alreadyHere.contains(hash) { return (index, .failure(AlreadyHere())) }
                         if relink.contains(hash), let outcome = try? await CloudAI.$offline.withValue(true, operation: { try await StatementReader.read(url, data: data) }) {
-                            return (index, .success((hash, data, outcome)))
+                            let period = url.pathExtension.lowercased() == "pdf" ? PDFStatement.period(ofPDF: data) : nil
+                            return (index, .success((hash, data, outcome, period)))
                         }
                         let outcome = try await StatementReader.read(url, data: data)
-                        return (index, .success((hash, data, outcome)))
+                        let period = url.pathExtension.lowercased() == "pdf" ? PDFStatement.period(ofPDF: data) : nil
+                        return (index, .success((hash, data, outcome, period)))
                     } catch {
                         return (index, .failure(error))
                     }
@@ -561,6 +565,7 @@ extension BudgetStore {
         var keyCache: [String: String] = [:]
         var ids: Set<UUID> = []
         let seen = wordsSeen()
+        let activeSpellings = (library.spellings ?? [:]).filter { library.merchants[$0.value] != nil }
         for row in rows {
             let amount = library.accounts[a].invertAmounts == true ? -row.amount : row.amount
             let key: String
@@ -569,7 +574,7 @@ extension BudgetStore {
             if let cached = keyCache[cacheKey] { key = cached }
             else {
                 key = MerchantResolver.key(for: row.description, amount: amount, existingKeys: library.merchants.keys,
-                                           spellings: (library.spellings ?? [:]).filter { library.merchants[$0.value] != nil }, seen: seen)
+                                           spellings: activeSpellings, seen: seen)
                 keyCache[cacheKey] = key
             }
             var entry = LedgerEntry(accountID: accountID, date: row.date, description: row.description, amount: amount,
@@ -596,12 +601,13 @@ extension BudgetStore {
     }
 
     /// Keeps the file itself, so its charges can be shown in the original later.
-    func keep(_ data: Data, hash: String, url: URL, accountID: UUID, rows: [CanonicalRow], check: StatementCheck = .none) {
+    func keep(_ data: Data, hash: String, url: URL, accountID: UUID, rows: [CanonicalRow], check: StatementCheck = .none,
+              period precomputedPeriod: (start: String, end: String)?? = nil) {
         let ext = url.pathExtension.lowercased()
         var source = SourceFile(id: hash, name: url.lastPathComponent, ext: ext.isEmpty ? "txt" : ext, accountID: accountID, added: .now,
                                 rows: rows.count, firstDate: rows.map(\.date).min(), lastDate: rows.map(\.date).max(), check: nil)
         if source.isPDF {
-            let period = PDFStatement.period(ofPDF: data)
+            let period = precomputedPeriod ?? PDFStatement.period(ofPDF: data)
             source.periodStart = period?.start ?? ""; source.periodEnd = period?.end ?? ""
         }
         switch check {

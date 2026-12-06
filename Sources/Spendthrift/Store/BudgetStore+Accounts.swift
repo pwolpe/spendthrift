@@ -97,8 +97,11 @@ extension BudgetStore {
     /// can be answered without opening it. Read on this Mac only: a file that needs a model stays unnamed.
     private func describeDownloads() {
         downloadPreviews = downloadPreviews.filter { downloadCandidates.contains($0.key) }
-        for url in downloadCandidates where downloadPreviews[url] == nil {
+        downloadPreviewing = downloadPreviewing.filter { downloadCandidates.contains($0) }
+        for url in downloadCandidates where downloadPreviews[url] == nil && !downloadPreviewing.contains(url) {
+            downloadPreviewing.insert(url)
             Task {
+                defer { downloadPreviewing.remove(url) }
                 let outcome = await Task.detached(priority: .utility) { () -> StatementReader.Outcome? in
                     guard let data = try? Data(contentsOf: url) else { return nil }
                     return try? await CloudAI.$offline.withValue(true) { try await StatementReader.read(url, data: data) }
@@ -187,9 +190,15 @@ extension BudgetStore {
     }
 
     func dismissDownload(_ url: URL) {
-        if let data = try? Data(contentsOf: url) { library.dismissedDownloads.insert(Self.hash(data)) }
-        changed()
         withAnimation { downloadCandidates.removeAll { $0 == url } }
+        downloadPreviews[url] = nil
+        Task {
+            let digest = await Task.detached(priority: .utility) { (try? Data(contentsOf: url)).map(Self.hash) }.value
+            if let digest {
+                library.dismissedDownloads.insert(digest)
+                savedOnly()
+            }
+        }
     }
 
     func importAllDownloads() {

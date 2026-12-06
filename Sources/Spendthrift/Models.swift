@@ -404,8 +404,9 @@ struct Month: Hashable, Comparable, Identifiable {
     var shortName: String { firstDay.formatted(.dateTime.month(.abbreviated)) }
 
     func adding(_ months: Int) -> Month {
-        let d = Calendar.current.date(byAdding: .month, value: months, to: firstDay) ?? firstDay
-        return Month(date: d)
+        let total = year * 12 + (month - 1) + months
+        let y = total >= 0 ? total / 12 : (total - 11) / 12
+        return Month(year: y, month: total - y * 12 + 1)
     }
 
     static func < (a: Month, b: Month) -> Bool { (a.year, a.month) < (b.year, b.month) }

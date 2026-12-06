@@ -14,7 +14,7 @@ extension BudgetStore {
     /// within a few days), or when it equals the balance of a statement that closed shortly before.
     /// A stretch between two statements that a payment was plainly made for is a statement to find;
     /// a stretch nobody paid anything for is just a month the card wasn't used.
-    func reconcileCards(cardAccount: [UUID: String], cardDays: [String: Set<Int>]) -> (covered: [UUID: Bool], cards: [String: CardCoverage]) {
+    func reconcileCards(cardAccount: [UUID: String], cardDays: [String: Set<Int>], excluding apartAccounts: Set<UUID> = []) -> (covered: [UUID: Bool], cards: [String: CardCoverage]) {
         var parsed: [String: Int] = [:]
         func day(_ s: String) -> Int? {
             if let d = parsed[s] { return d }
@@ -33,7 +33,7 @@ extension BudgetStore {
         var credits: [String: [Credit]] = [:]
         var bySource: [String: (purchases: Double, net: Double)] = [:]
         var firstCharge: [String: Int] = [:]
-        for e in library.entries {
+        for e in library.entries where !apartAccounts.contains(e.accountID) {
             guard let d = day(e.date) else { continue }
             let info = library.merchants[e.merchantKey]
             if let issuer = cardAccount[e.accountID] {
@@ -54,7 +54,7 @@ extension BudgetStore {
         }
         var statements: [String: [Statement]] = [:]
         for source in library.sources ?? [] {
-            guard let account = source.accountID, let issuer = cardAccount[account],
+            guard let account = source.accountID, !apartAccounts.contains(account), let issuer = cardAccount[account],
                   let close = (source.periodEnd.flatMap { $0.isEmpty ? nil : day($0) }) ?? source.lastDate.flatMap(day) else { continue }
             let sums = bySource[source.id] ?? (0, 0)
             statements[issuer, default: []].append(Statement(account: account, start: source.periodStart.flatMap { $0.isEmpty ? nil : day($0) },
@@ -345,8 +345,10 @@ extension BudgetStore {
             }
             library.entries[i].merchantKey = key
         }
-        // The lumped payees are empty now; a confirmed one would otherwise linger as a name with nothing in it.
-        for old in becomes.keys { library.merchants[old] = nil }
+        // Any lumped payee that is now empty goes away (a confirmed one would otherwise linger with nothing in it);
+        // one that still has non-wire entries keeps its record.
+        let stillUsed = Set(library.entries.map(\.merchantKey))
+        for old in becomes.keys where !stillUsed.contains(old) { library.merchants[old] = nil }
         pruneUnusedPlaces()
         library.save(paths: paths)
     }

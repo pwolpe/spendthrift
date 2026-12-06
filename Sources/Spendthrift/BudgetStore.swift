@@ -144,6 +144,7 @@ final class BudgetStore {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored var cloudAttempted: Set<String> = []
     @ObservationIgnored var autoAttempted: Set<URL> = []
+    @ObservationIgnored var downloadPreviewing: Set<URL> = []
     @ObservationIgnored var downloadsWatcher: DispatchSourceFileSystemObject?
     @ObservationIgnored var downloadsDebounce: Task<Void, Never>?
     @ObservationIgnored private var cashflowWrite: Task<Void, Never>?
@@ -311,11 +312,15 @@ final class BudgetStore {
         }
         let day = { (d: Date) in Int(d.timeIntervalSinceReferenceDate / 86_400) }
 
+        // Accounts kept apart (someone else's money looked after here) are built the same way but
+        // never join the main list, so no total anywhere in the app can pick them up by accident.
+        let apartAccounts = Set(library.accounts.filter { $0.apart != nil }.map(\.id))
+
         // Which days each card issuer's statements cover. A payment to a card counts as a plain
         // transfer only if that card's purchases are here too; otherwise the payment is the only
         // record of the spending, and has to count.
         var cardAccount: [UUID: String] = [:]
-        for a in library.accounts {
+        for a in library.accounts where !apartAccounts.contains(a.id) {
             let lower = a.name.lowercased()
             if !lower.contains("checking"), !lower.contains("savings"), let issuer = Self.issuer(in: a.name) { cardAccount[a.id] = issuer }
         }
@@ -326,14 +331,11 @@ final class BudgetStore {
             cardDays[issuer, default: []].insert(day(d))
             if e.amount > 0 { cardSpend[issuer, default: 0] += e.amount }
         }
-        let tie = reconcileCards(cardAccount: cardAccount, cardDays: cardDays)
+        let tie = reconcileCards(cardAccount: cardAccount, cardDays: cardDays, excluding: apartAccounts)
         var coverage = tie.cards
 
         var list: [Transaction] = []
         list.reserveCapacity(library.entries.count)
-        // Accounts kept apart (someone else's money looked after here) are built the same way but
-        // never join the main list, so no total anywhere in the app can pick them up by accident.
-        let apartAccounts = Set(library.accounts.filter { $0.apart != nil }.map(\.id))
         var apartList: [Transaction] = []
         // Oldest first. Sorting where each line goes is far cheaper than sorting the finished lines.
         let when = library.entries.map { date($0.date) }
@@ -347,15 +349,15 @@ final class BudgetStore {
             // A payment to a card is a plain transfer only when it ties to that card's statements;
             // otherwise the payment is the only record of the spending, and has to count.
             if tie.covered[e.id] == false { category = .uncoveredCards }
-            list.append(Transaction(
+            var txn = Transaction(
                 id: e.id, date: date, month: Month(isoDay: e.date) ?? Month(date: date), description: e.description, amount: e.amount,
                 merchant: info?.name ?? KeywordExtractor.displayName(for: e.description), merchantKey: e.merchantKey,
                 category: category,
                 account: accountNames[e.accountID] ?? "", accountID: e.accountID,
                 source: e.override != nil ? .user : (info?.source ?? .ai),
-                needsCheck: e.override == nil && unchecked, isOverride: e.override != nil))
-            if let note = e.note, !note.isEmpty { list[list.count - 1].note = note }
-            if apartAccounts.contains(e.accountID) { apartList.append(list.removeLast()) }
+                needsCheck: e.override == nil && unchecked, isOverride: e.override != nil)
+            if let note = e.note, !note.isEmpty { txn.note = note }
+            if apartAccounts.contains(e.accountID) { apartList.append(txn) } else { list.append(txn) }
         }
         setApart = apartList
         for issuer in coverage.keys {
@@ -451,7 +453,7 @@ final class BudgetStore {
     func spending(in month: Month) -> [Transaction] { spendingByMonth[month] ?? [] }
 
     func totalSpent(in month: Month) -> Double {
-        spending(in: month).reduce(0) { $0 + $1.amount }
+        cached("spent|\(month.key)") { spending(in: month).reduce(0) { $0 + $1.amount } }
     }
 
     /// What came back in a month from places money is spent: refunds and credits, newest first. They
@@ -461,10 +463,12 @@ final class BudgetStore {
     }
 
     func categoryTotals(in month: Month) -> [(category: Category, total: Double)] {
-        Dictionary(grouping: spending(in: month), by: \.category)
-            .map { ($0.key, $0.value.reduce(0) { $0 + $1.amount }) }
-            .filter { $0.1 > 0.005 }
-            .sorted { $0.1 > $1.1 }
+        cached("cat-totals|\(month.key)") {
+            Dictionary(grouping: spending(in: month), by: \.category)
+                .map { ($0.key, $0.value.reduce(0) { $0 + $1.amount }) }
+                .filter { $0.1 > 0.005 }
+                .sorted { $0.1 > $1.1 }
+        }
     }
 
     func topMerchants(in month: Month, limit: Int = 5) -> [(key: String, name: String, category: Category, total: Double, count: Int)] {
