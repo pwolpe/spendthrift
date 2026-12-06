@@ -46,11 +46,7 @@ enum PDFStatement {
     private static func table(fromText text: String, pages: [String], positional positionalText: String?, url: URL) async throws -> CSVTable {
 
         let knownIssuer = detectIssuer(text)
-        // Chase names its files "20260125-statements-1234-.pdf" after the account as it is today, even
-        // when an older statement inside still prints a replaced card's number. Trust the file name there.
-        let fromFileName = url.lastPathComponent.range(of: #"statements-\d{4}-"#, options: .regularExpression)
-            .map { String(url.lastPathComponent[$0].filter(\.isNumber)) }
-        let last4 = fromFileName ?? detectLast4(text) ?? StatementReader.cardDigits(in: url)
+        let last4 = accountDigits(inFileName: url.lastPathComponent) ?? detectLast4(text) ?? StatementReader.cardDigits(in: url)
         // A statement that prints no full date still says when it closes in its period or its file name. If
         // nothing does, today stands in, and the reading is marked as needing a look: the year of every
         // dated line is then a guess, and wrong dates must not be stored as if they were right.
@@ -316,11 +312,29 @@ enum PDFStatement {
         return opening == closing ? .verified : .mismatch("the balance changed, but the statement lists no transactions")
     }
 
+    /// Banks name downloads after the account as it is today ("20260125-statements-1234-.pdf",
+    /// "1234 - Checking - Aug 21, 2026.pdf"), even when an older statement inside still prints a
+    /// replaced card's number, or prints its number in a way that can't be read. Trust the file name there.
+    static func accountDigits(inFileName name: String) -> String? {
+        (name.range(of: #"statements-\d{4}-"#, options: .regularExpression)
+            ?? name.range(of: #"^\d{4} - (?=[A-Za-z])"#, options: .regularExpression))
+            .map { String(name[$0].filter(\.isNumber)) }
+    }
+
     static func detectLast4(_ text: String) -> String? {
         let pattern = #"(?i)(?:ending in|account ending|acct ending|account number|account #|card number)[^0-9]{0,40}?(?:[x*•\d]{1,}[\s-]){0,3}(\d{4,5})\b"#
-        guard let re = try? NSRegularExpression(pattern: pattern),
-              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let r = Range(m.range(at: 1), in: text) else {
+        // A label whose number isn't in the text ("Account Number:" with the digits drawn so they
+        // can't be copied) can reach past it to the next figure, often the bank's phone number
+        // ("Service Center: 1-800-935-9935"). Four digits that end a phone number are not an account.
+        let phone = #"(?:\b1[\s.-])?\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]$"#
+        let found = (try? NSRegularExpression(pattern: pattern))?
+            .matches(in: text, range: NSRange(text.startIndex..., in: text))
+            .compactMap { Range($0.range(at: 1), in: text) }
+            .first { r in
+                let start = text.index(r.lowerBound, offsetBy: -12, limitedBy: text.startIndex) ?? text.startIndex
+                return text[start..<r.lowerBound].range(of: phone, options: .regularExpression) == nil
+            }
+        guard let r = found else {
             // "Primary Account: 000012345678901" (Chase checking)
             if let r = text.range(of: #"(?i)primary account[:\s]+\d{6,}"#, options: .regularExpression) {
                 return String(text[r].filter(\.isNumber).suffix(4))

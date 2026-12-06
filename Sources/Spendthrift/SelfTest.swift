@@ -802,6 +802,14 @@ enum SelfTest {
               && PDFStatement.statementMonths("Statement Period: Oct 4 – Nov 3, 2026") == ["2026-10", "2026-11"])
         check("pdf: the closing date and the last digits", d(PDFStatement.detectClosingDate("Opening/Closing Date 10/04/26 - 11/03/26")) == "2026-11-03"
               && PDFStatement.detectLast4("Account ending in 4090") == "4090" && PDFStatement.detectLast4("Primary Account: 000012345678901") == "8901")
+        // A label whose number can't be read must not reach on to the bank's phone number; the file name says which account.
+        check("pdf: a phone number is not an account, and a bank's file name says which account it is",
+              PDFStatement.detectLast4("Account Number:\nWeb site:\nChase.com\nService Center:\n1-800-935-9935\n") == nil
+              && PDFStatement.detectLast4("Call 1-800-935-9935. Account ending in 4090") == "4090"
+              && PDFStatement.detectLast4("Card number: 4147 2000 1234 5678") == "5678"
+              && PDFStatement.accountDigits(inFileName: "1234 - Checking - Aug 21, 2026.pdf") == "1234"
+              && PDFStatement.accountDigits(inFileName: "20260125-statements-1234-.pdf") == "1234"
+              && PDFStatement.accountDigits(inFileName: "2026 statement.pdf") == nil)
         // No printed closing date: the period, then the file name, then nothing (and the reading is marked).
         check("pdf: a statement with no closing date is dated from its period or its file name, never from today",
               d(PDFStatement.closingDate(text: "Billing cycle Oct 4 - Nov 3, 2026", fileName: "x.pdf")) == "2026-11-03"
