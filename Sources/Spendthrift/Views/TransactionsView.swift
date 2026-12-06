@@ -273,7 +273,7 @@ struct TransactionInspector: View {
                             .frame(maxWidth: .infinity)
                             .help("The line exactly as your statement prints it")
                         VStack(spacing: 6) {
-                            ReceiptLine(value: store.accountLabel(t.accountID), help: "Open \(store.accountLabel(t.accountID))",
+                            ReceiptLine(value: store.accountLabel(t.accountID), truncation: .middle, help: "Open \(store.accountLabel(t.accountID))",
                                         action: { store.showAccount(t.accountID) }) { Text("Paid with").font(.callout) }
                             ReceiptLine(value: t.isUnknown ? "Not sorted" : t.category.displayName,
                                         help: "Open every charge filed under \(t.isUnknown ? "Not sorted" : t.category.displayName)",

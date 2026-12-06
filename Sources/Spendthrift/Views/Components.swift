@@ -100,6 +100,8 @@ struct ReceiptLine<Label: View>: View {
     var value: String
     var valueColor: Color = .primary
     var bold = false
+    /// Where a value too long for the line loses letters: the middle for an account, so its last digits stay.
+    var truncation: Text.TruncationMode = .tail
     /// When given, the whole line opens something, and says what.
     var help: String?
     var action: (() -> Void)?
@@ -119,11 +121,13 @@ struct ReceiptLine<Label: View>: View {
 
     private var line: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            label.layoutPriority(1)
+            // The label never wraps: a long value gives way instead.
+            label.fixedSize(horizontal: true, vertical: false).layoutPriority(1)
             Dots().stroke(Color.primary.opacity(0.25), style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [0.1, 4.5]))
                 .frame(height: 1).frame(minWidth: 12)
                 .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
-            Text(value).font(Theme.mono(13, bold ? .bold : .medium)).foregroundStyle(hovering ? Theme.accent : valueColor).lineLimit(1).layoutPriority(2)
+            Text(value).font(Theme.mono(13, bold ? .bold : .medium)).foregroundStyle(hovering ? Theme.accent : valueColor)
+                .lineLimit(1).truncationMode(truncation).layoutPriority(2)
             if action != nil {
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
                     .foregroundStyle(hovering ? Theme.accent : Color.secondary.opacity(0.5))
@@ -465,6 +469,15 @@ struct EditableName: View {
                 Text(text.isEmpty ? "Name" : text + " ")
                     .font(font).lineLimit(1).hidden()
                     .overlay(alignment: centered ? .center : .leading) {
+                        // A name too long for the space shrinks a little, then ends in "…", rather than being cut
+                        // off mid-letter. While it is being edited the field shows it all, scrolling.
+                        Text(text.isEmpty ? "Name" : text)
+                            .font(font).lineLimit(1).minimumScaleFactor(0.75).truncationMode(.tail)
+                            .foregroundStyle(text.isEmpty ? .secondary : .primary)
+                            .opacity(editing ? 0 : 1)
+                            .allowsHitTesting(false)
+                    }
+                    .overlay(alignment: centered ? .center : .leading) {
                         TextField("Name", text: $text)
                             .textFieldStyle(.plain)
                             .font(font)
@@ -472,6 +485,7 @@ struct EditableName: View {
                             .focused($editing)
                             .onSubmit { commit(); editing = false }
                             .onExitCommand { cancel(); editing = false }
+                            .opacity(editing ? 1 : 0.011)
                     }
                     .overlay(alignment: .bottom) {
                         // The line a form leaves for writing on.
