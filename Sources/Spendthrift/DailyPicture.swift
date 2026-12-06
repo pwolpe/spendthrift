@@ -140,9 +140,18 @@ final class DailyPicture {
     }()
 
     private var galleryFile: URL { folder.appendingPathComponent("gallery.json") }
+    @ObservationIgnored private var galleryCache: [Picture]?
     private var gallery: [Picture] {
-        get { (try? Data(contentsOf: galleryFile)).flatMap { try? JSONDecoder().decode([Picture].self, from: $0) } ?? [] }
-        set { if let data = try? JSONEncoder().encode(newValue) { try? data.write(to: galleryFile, options: .atomic) } }
+        get {
+            if let galleryCache { return galleryCache }
+            let loaded = (try? Data(contentsOf: galleryFile)).flatMap { try? JSONDecoder().decode([Picture].self, from: $0) } ?? []
+            galleryCache = loaded
+            return loaded
+        }
+        set {
+            galleryCache = newValue
+            if let data = try? JSONEncoder().encode(newValue) { try? data.write(to: galleryFile, options: .atomic) }
+        }
     }
 
     private func url(for picture: Picture) -> URL? {
@@ -292,8 +301,8 @@ final class DailyPicture {
             return nil
         }
 
-        let file = "tony-\(Int(Date.now.timeIntervalSince1970)).png"
-        try? drawn.write(to: folder.appendingPathComponent(file))
+        let file = "tony-\(Int(Date.now.timeIntervalSince1970))-\(UUID().uuidString.prefix(8)).png"
+        guard (try? drawn.write(to: folder.appendingPathComponent(file), options: .atomic)) != nil else { return nil }
         let picture = Picture(file: file, caption: scene.caption, merchant: pick.merchant,
                               date: pick.date.map { DateParsing.iso.string(from: $0) }, seen: false, model: used, style: style.id, who: who,
                               amount: pick.amount, trip: pick.trip, receipt: true, entry: pick.entry?.uuidString)
@@ -464,7 +473,8 @@ final class TripPictures {
     private(set) var drawing: Set<String> = []
     /// Trips whose picture could not be drawn this sitting, and at which step: said on the page, with a way to try again.
     private(set) var failed: [String: String] = [:]
-    @ObservationIgnored private var images: [String: NSImage] = [:]
+    private(set) var images: [String: NSImage] = [:]
+    @ObservationIgnored private var loadingImages: Set<String> = []
 
     private let folder: URL = {
         let dir = BudgetPaths().root.appendingPathComponent("Pictures/Trips", isDirectory: true)
@@ -478,11 +488,25 @@ final class TripPictures {
     }
 
     func picture(for story: Story) -> (image: NSImage, info: Kept)? {
-        guard let info = kept[story.fingerprint] else { return nil }
-        if let image = images[story.fingerprint] { return (image, info) }
-        guard let image = NSImage(contentsOf: folder.appendingPathComponent(info.file)) else { return nil }
-        images[story.fingerprint] = image
-        return (image, info)
+        let key = story.fingerprint
+        guard let info = kept[key] else { return nil }
+        if let image = images[key] { return (image, info) }
+        let file = folder.appendingPathComponent(info.file)
+        if ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil {
+            guard let image = NSImage(contentsOf: file) else { return nil }
+            images[key] = image
+            return (image, info)
+        }
+        guard !loadingImages.contains(key) else { return nil }
+        loadingImages.insert(key)
+        Task.detached(priority: .userInitiated) {
+            let loaded = NSImage(contentsOf: file)
+            await MainActor.run {
+                self.loadingImages.remove(key)
+                if let loaded { self.images[key] = loaded }
+            }
+        }
+        return nil
     }
 
     func isDrawing(_ story: Story) -> Bool { drawing.contains(story.fingerprint) }
@@ -512,24 +536,25 @@ final class TripPictures {
         if let paul = DailyPicture.paulPhoto {
             cast = [[("Tony", tony)], [("Paul", paul)], [("Tony", tony), ("Paul", paul)]].randomElement()!
         }
+        let castNames = cast.map(\.name)
         async let chosen = CloudImage.bestModel()
         async let planned = CloudImage.scene(merchant: pick.merchant, category: pick.category.displayName, amount: pick.amount,
-                                             cast: cast.map(\.name), trip: story.name, tripPlace: story.place)
+                                             cast: castNames, trip: story.name, tripPlace: story.place)
         let model = await chosen
         guard let scene = await planned else { failed[key] = "the scene could not be thought up"; return }
         let style = CloudImage.styles.randomElement()!
         let receipt = CloudImage.Receipt(merchant: pick.merchant, what: scene.what, total: Money.format(pick.amount))
-        var best: Data?, bestMarks = Int.min
+        var best: Data?, bestImage: NSImage?, bestMarks = Int.min
         for _ in 0..<2 {
             guard let candidate = await CloudImage.draw(scene: scene.scene, cast: cast, model: model, style: style.look, receipt: receipt),
-                  NSImage(data: candidate) != nil else { continue }
+                  let image = NSImage(data: candidate) else { continue }
             let marks = await CloudImage.receiptReads(candidate, receipt: receipt) ?? 4
-            if marks > bestMarks { best = candidate; bestMarks = marks }
+            if marks > bestMarks { best = candidate; bestImage = image; bestMarks = marks }
             if bestMarks >= 4 { break }
         }
-        guard let best, let image = NSImage(data: best) else { failed[key] = "the picture did not come back"; return }
-        let file = "trip-\(Int(Date.now.timeIntervalSince1970)).png"
-        guard (try? best.write(to: folder.appendingPathComponent(file))) != nil else { failed[key] = "the picture could not be saved"; return }
+        guard let best, let image = bestImage else { failed[key] = "the picture did not come back"; return }
+        let file = "trip-\(Int(Date.now.timeIntervalSince1970))-\(UUID().uuidString.prefix(8)).png"
+        guard (try? best.write(to: folder.appendingPathComponent(file), options: .atomic)) != nil else { failed[key] = "the picture could not be saved"; return }
         images[key] = image
         withAnimation(.easeInOut(duration: 0.4)) {
             kept[key] = Kept(file: file, caption: scene.caption, merchant: pick.merchant, amount: pick.amount, date: DateParsing.iso.string(from: pick.date))
@@ -552,7 +577,7 @@ struct TripPictureCard: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Color.black.opacity(0.06)
                         .aspectRatio(21.0 / 9.0, contentMode: .fit)
-                        .overlay { Image(nsImage: image).resizable().aspectRatio(contentMode: .fill) }
+                        .overlay { ReadyImage(image: image).id(ObjectIdentifier(image)) }
                         .clipShape(.rect(cornerRadius: 16, style: .continuous))
                         .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline) }
                         .shadow(color: .black.opacity(0.10), radius: 14, y: 5)

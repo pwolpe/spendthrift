@@ -17,16 +17,17 @@ enum Notifier {
             content.body = body
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
-        center.getNotificationSettings { settings in
+        Task { @MainActor in
+            let settings = await center.notificationSettings()
             switch settings.authorizationStatus {
-            case .authorized, .provisional: send()
+            case .authorized, .provisional:
+                send()
             case .notDetermined:
-                Task { @MainActor in
-                    guard !askedPermission else { return }
-                    askedPermission = true
-                    center.requestAuthorization(options: [.alert, .sound]) { granted, _ in if granted { send() } }
-                }
-            default: break
+                guard !askedPermission else { return }
+                askedPermission = true
+                if (try? await center.requestAuthorization(options: [.alert, .sound])) == true { send() }
+            default:
+                break
             }
         }
     }

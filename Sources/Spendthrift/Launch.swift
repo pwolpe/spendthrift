@@ -6,14 +6,18 @@ import Observation
 enum Launch {
     static let enabled = ProcessInfo.processInfo.environment["SPENDTHRIFT_TIMING"] != nil
     private static let began = Date.now
+    private static let lock = NSLock()
     nonisolated(unsafe) private static var last = Date.now
 
     static func mark(_ step: String) {
         guard enabled else { return }
         let now = Date.now
-        if step == "main" { print(String(format: "TIMING process reached main at %.3f", now.timeIntervalSince1970)) }
-        print(String(format: "TIMING %6.0f ms  (+%4.0f)  %@", now.timeIntervalSince(began) * 1000, now.timeIntervalSince(last) * 1000, step))
+        lock.lock()
+        let sinceLast = now.timeIntervalSince(last)
         last = now
+        lock.unlock()
+        if step == "main" { print(String(format: "TIMING process reached main at %.3f", now.timeIntervalSince1970)) }
+        print(String(format: "TIMING %6.0f ms  (+%4.0f)  %@", now.timeIntervalSince(began) * 1000, sinceLast * 1000, step))
     }
 }
 

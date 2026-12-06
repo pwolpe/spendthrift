@@ -165,6 +165,7 @@ enum ChatAnalyst {
         /// For a question about order items: the items themselves.
         var items: [BudgetStore.OrderRow] = []
         var ofItems = false
+        var flip = false
     }
 
     /// The same computing, over what was inside the orders.
@@ -251,17 +252,19 @@ enum ChatAnalyst {
         let value = { (t: Transaction) in flip ? -t.amount : t.amount }
         let total = matches.reduce(0) { $0 + value($1) }
 
+        let calendar = Calendar.current
+        let weekdays = calendar.weekdaySymbols
         func key(_ t: Transaction) -> (sort: String, label: String)? {
             switch q.groupBy {
             case "category": return (t.category.rawValue, t.category.displayName)
             case "place": return (t.merchantKey, t.merchant)
             case "month": return (t.month.key, t.month.title)
             case "week":
-                let start = Calendar.current.dateInterval(of: .weekOfYear, for: t.date)?.start ?? t.date
+                let start = calendar.dateInterval(of: .weekOfYear, for: t.date)?.start ?? t.date
                 return (DateParsing.iso.string(from: start), "Week of " + start.formatted(.dateTime.month(.abbreviated).day()))
             case "day_of_week":
-                let d = Calendar.current.component(.weekday, from: t.date)
-                return (String(d), Calendar.current.weekdaySymbols[d - 1])
+                let d = calendar.component(.weekday, from: t.date)
+                return (String(d), weekdays[d - 1])
             case "account": return (t.account, Redactor.accountLabel(t.account))
             case "trip": return storyOf[t.id].map { ($0, $0) }
             default: return nil
@@ -282,16 +285,21 @@ enum ChatAnalyst {
             groups.sort { chronological ? $0.sort < $1.sort : (q.measure == "count" ? $0.count > $1.count : $0.value > $1.value) }
             if !chronological { groups = Array(groups.prefix(q.top)) } else { groups = Array(groups.suffix(40)) }
         }
-        let monthsInRange = max(1, Set(matches.map(\.month)).count)
+        let fromMonth = q.from.map(Month.init(date:))
+        let toMonth = q.to.map(Month.init(date:))
+        let coveredMonths = store.months.filter { m in
+            (fromMonth.map { m >= $0 } ?? true) && (toMonth.map { m <= $0 } ?? true)
+        }.count
+        let monthsInRange = max(1, coveredMonths > 0 ? coveredMonths : Set(matches.map(\.month)).count)
         let isMoney = q.measure != "count"
         let shownTotal = q.measure == "average" ? total / Double(monthsInRange) : (q.measure == "count" ? Double(matches.count) : total)
         return Computed(name: q.name, total: shownTotal, count: matches.count,
                         groups: groups.map { ($0.label, q.measure == "count" ? Double($0.count) : $0.value, $0.count, $0.category) },
                         transactions: Array(matches.sorted { abs($0.amount) > abs($1.amount) }.prefix(q.measure == "list" || q.groupBy == "none" ? q.top : 0)),
-                        isMoney: isMoney)
+                        isMoney: isMoney, flip: flip)
     }
 
-    private static func describe(_ c: Computed, flip: Bool = false) -> [String: Any] {
+    private static func describe(_ c: Computed) -> [String: Any] {
         let money = { (v: Double) in Money.format(v) }
         var out: [String: Any] = ["name": c.name, "transactions_matched": c.count,
                                   c.isMoney ? "total" : "count": c.isMoney ? money(c.total) : String(Int(c.total))]
@@ -307,7 +315,9 @@ enum ChatAnalyst {
         }
         if !c.transactions.isEmpty {
             out["largest_transactions"] = c.transactions.prefix(15).map {
-                ["date": $0.date.formatted(.dateTime.month(.wide).day().year()), "place": $0.merchant, "amount": money(abs($0.amount)), "category": $0.category.displayName] as [String: Any]
+                let signed = c.flip ? -$0.amount : $0.amount
+                return ["date": $0.date.formatted(.dateTime.month(.wide).day().year()), "place": $0.merchant, "amount": money(signed),
+                        "direction": $0.amount < 0 ? "in (refund/credit)" : "out", "category": $0.category.displayName] as [String: Any]
             }
         }
         return out
@@ -358,8 +368,9 @@ enum ChatAnalyst {
         Figures marked as from the order history are things that were ordered: say "ordered" or "bought", not \
         "charged", and give the date when the question is about when.
         """
+        let conversationText = conversation
         let written = await Timeout.run(45) {
-            try? await CloudAI.complete(job: "Answering questions", system: writer, user: "\(conversation)Question: \(question)\n\nFigures computed by the app:\n\(factsText)\(notesText)",
+            try? await CloudAI.complete(job: "Answering questions", system: writer, user: "\(conversationText)Question: \(question)\n\nFigures computed by the app:\n\(factsText)\(notesText)",
                                         json: false, maxTokens: 4_000, temperature: 0.3, timeout: 40)
         }?.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -388,7 +399,7 @@ enum ChatAnalyst {
             }
         } else {
             rows = shown.transactions.prefix(10).map {
-                ($0.merchant, $0.date.formatted(.dateTime.month(.abbreviated).day().year()), Money.format(abs($0.amount)), $0.category)
+                ($0.merchant, $0.date.formatted(.dateTime.month(.abbreviated).day().year()), Money.format(shown.flip ? -$0.amount : $0.amount), $0.category)
             }
         }
         var answer = Answer(question: question, query: SpendingQuery(from: first, to: last), headline: headline, rows: rows)
@@ -398,10 +409,11 @@ enum ChatAnalyst {
         return (answer, Turn(question: question, plan: String(planReply.prefix(1_500)), answer: headline))
     }
 
+    private static let dollarRE = try! NSRegularExpression(pattern: #"\$[\d,]*\d(?:\.\d{2})?"#)
+
     /// "$1,234.56" style amounts in a piece of text.
     static func dollarAmounts(in text: String) -> [String] {
-        guard let re = try? NSRegularExpression(pattern: #"\$[\d,]*\d(?:\.\d{2})?"#) else { return [] }
-        return re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+        dollarRE.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
     }
 }
 
@@ -463,10 +475,28 @@ enum ChatAction: Hashable {
         var overrides: [UUID: Category] = [:]
     }
     @MainActor private static var snapshots: [ChatAction: Snapshot] = [:]
+    @MainActor private static var snapshotOrder: [ChatAction] = []
+
+    @MainActor
+    private static func storeSnapshot(_ snapshot: Snapshot, for action: ChatAction) {
+        if snapshots[action] == nil { snapshotOrder.append(action) }
+        snapshots[action] = snapshot
+        while snapshotOrder.count > 20 {
+            let oldest = snapshotOrder.removeFirst()
+            snapshots[oldest] = nil
+        }
+    }
+
+    @MainActor
+    private static func removeSnapshot(for action: ChatAction) {
+        snapshots[action] = nil
+        snapshotOrder.removeAll { $0 == action }
+    }
 
     /// Does it, and says what was done.
     @MainActor
     func perform() -> String {
+        Self.removeSnapshot(for: self)
         let store = BudgetStore.shared
         let keys = Set(store.charges(at: payee).map(\.merchantKey))
         // The payee may have been combined or renamed since the question was put: say so, and change nothing.
@@ -478,11 +508,11 @@ enum ChatAction: Hashable {
         for entry in store.library.entries where keys.contains(entry.merchantKey) { if let own = entry.override { snapshot.overrides[entry.id] = own } }
         switch self {
         case .file(_, let category, _):
-            Self.snapshots[self] = snapshot
+            Self.storeSnapshot(snapshot, for: self)
             for key in keys { store.setCategory(category, forPlace: key) }
             return "Done. \(payee) is filed under \(category.displayName)."
         case .rename(_, let name):
-            Self.snapshots[self] = snapshot
+            Self.storeSnapshot(snapshot, for: self)
             for key in keys { store.renamePlace(key, to: name) }
             return "Done. \(payee) is now \(name)."
         case .combine(_, let into):
@@ -513,7 +543,7 @@ enum ChatAction: Hashable {
                 }
                 for i in store.library.entries.indices { if let own = snapshot.overrides[store.library.entries[i].id] { store.library.entries[i].override = own } }
                 store.changed()
-                Self.snapshots[self] = nil
+                Self.removeSnapshot(for: self)
                 return "Put back."
             }
         case .rename(let payee, _):
@@ -526,7 +556,7 @@ enum ChatAction: Hashable {
                     store.library.merchants[key]?.confirmed = before.confirmed
                 }
                 store.changed()
-                Self.snapshots[self] = nil
+                Self.removeSnapshot(for: self)
                 return "It is \(payee) again."
             }
         case .combine: return nil

@@ -14,31 +14,45 @@ final class ProductImages {
     @ObservationIgnored private var loading: Set<String> = []
     @ObservationIgnored private var waiting: [String] = []
     @ObservationIgnored private var running = 0
+    @ObservationIgnored private var missingSaveTask: Task<Void, Never>?
     @ObservationIgnored private let folder = BudgetPaths().root.appendingPathComponent("Products", isDirectory: true)
     @ObservationIgnored private var missingFile: URL { folder.appendingPathComponent("none.json") }
     /// Off in test runs, so a snapshot never waits on the network.
     @ObservationIgnored private let online = ProcessInfo.processInfo.environment["SPENDTHRIFT_NO_CLOUD"] == nil
+
+    private enum FetchResult: Sendable {
+        case found(Data)
+        case missing
+        case failed
+    }
 
     private init() {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         missing = Set((try? Data(contentsOf: missingFile)).flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? [])
     }
 
-    /// The picture, if it is already here. Asking starts the fetch when it isn't.
+    /// The picture, if it is already here. Asking starts a background disk load or fetch when it isn't.
     func image(for asin: String?) -> NSImage? {
         guard let asin, asin.count == 10 else { return nil }
         if let image = images[asin] { return image }
         if missing.contains(asin) || loading.contains(asin) { return nil }
         loading.insert(asin)
         let file = folder.appendingPathComponent("\(asin).jpg")
-        if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
-            images[asin] = image
-            loading.remove(asin)
-            return image
+        let allowNetwork = online
+        Task.detached(priority: .utility) {
+            if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
+                await MainActor.run {
+                    self.images[asin] = image
+                    self.loading.remove(asin)
+                }
+                return
+            }
+            await MainActor.run {
+                guard allowNetwork else { self.loading.remove(asin); return }
+                self.waiting.append(asin)
+                self.pump()
+            }
         }
-        guard online else { loading.remove(asin); return nil }
-        waiting.append(asin)
-        pump()
         return nil
     }
 
@@ -46,32 +60,53 @@ final class ProductImages {
     private func pump() {
         while running < 6, let asin = waiting.popLast() {
             running += 1
+            let file = folder.appendingPathComponent("\(asin).jpg")
             Task {
-                let data = await Self.fetch(asin)
+                let result = await Self.fetch(asin)
                 running -= 1
                 loading.remove(asin)
-                if let data, let image = NSImage(data: data) {
-                    try? data.write(to: folder.appendingPathComponent("\(asin).jpg"))
-                    images[asin] = image
-                } else if data == nil {
-                    // Not there (the shop answers with a one-pixel blank): don't ask again.
+                switch result {
+                case .found(let data):
+                    if let image = NSImage(data: data) {
+                        images[asin] = image
+                        Task.detached(priority: .utility) { try? data.write(to: file, options: .atomic) }
+                    }
+                case .missing:
+                    // Not there (the shop answers with a one-pixel blank or 404): don't ask again.
                     missing.insert(asin)
-                    if let list = try? JSONEncoder().encode(Array(missing)) { try? list.write(to: missingFile, options: .atomic) }
+                    scheduleMissingSave()
+                case .failed:
+                    // Transient network failure: leave out of `missing` so it can be retried later.
+                    break
                 }
                 pump()
             }
         }
     }
 
-    /// The picture's bytes; nil when the shop has none for this product. (A failed connection also
-    /// comes back nil here, but is not recorded as missing: see the size check.)
-    nonisolated private static func fetch(_ asin: String) async -> Data? {
-        guard let url = URL(string: "https://m.media-amazon.com/images/P/\(asin).01._SCLZZZZZZZ_SX160_.jpg") else { return nil }
+    private func scheduleMissingSave() {
+        missingSaveTask?.cancel()
+        let snapshot = Array(missing)
+        let target = missingFile
+        missingSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            Task.detached(priority: .utility) {
+                if let list = try? JSONEncoder().encode(snapshot) { try? list.write(to: target, options: .atomic) }
+            }
+        }
+    }
+
+    /// Fetches the product's image, distinguishing a true missing product from a transient network error.
+    nonisolated private static func fetch(_ asin: String) async -> FetchResult {
+        guard let url = URL(string: "https://m.media-amazon.com/images/P/\(asin).01._SCLZZZZZZZ_SX160_.jpg") else { return .missing }
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200, data.count > 500 else { return nil }
-        return data
+              let status = (response as? HTTPURLResponse)?.statusCode else { return .failed }
+        if status == 200 { return data.count > 500 ? .found(data) : .missing }
+        if status == 404 { return .missing }
+        return .failed
     }
 }
 

@@ -17,15 +17,22 @@ enum CloudColumnMapper {
         purchases_are_negative: true if money spent appears as negative numbers in the amount column.
         """
         let reply = await Timeout.run(60) {
-            try? await CloudAI.complete(job: "Reading spreadsheets", system: system, user: "Columns: \(header)\n\nRows:\n\(sample)", json: true, maxTokens: 300, timeout: 50)
+            try? await CloudAI.complete(job: "Reading spreadsheets", system: system, user: "Columns: \(header)\n\nRows:\n\(sample)", json: true, maxTokens: 1_000, timeout: 50)
         }
         guard let reply, let o = CloudAI.object(from: reply) else { return nil }
         func column(_ key: String) -> Int? {
             guard let i = o[key] as? Int, (0..<table.columnCount).contains(i) else { return nil }
             return i
         }
-        guard let date = column("date"), let description = column("description"),
-              let format = (o["date_format"] as? String) ?? DateParsing.guessFormat(for: table.values(date)) else { return nil }
+        guard let date = column("date"), let description = column("description") else { return nil }
+        let dateValues = table.values(date)
+        let suggested = (o["date_format"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validSuggested: String? = suggested.flatMap { fmt in
+            guard !fmt.isEmpty, !fmt.contains("YYYY"), !fmt.contains("DD"),
+                  dateValues.prefix(20).contains(where: { !$0.isEmpty && DateParsing.parse($0, format: fmt) != nil }) else { return nil }
+            return fmt
+        }
+        guard let format = validSuggested ?? DateParsing.guessFormat(for: dateValues) else { return nil }
         let amount = column("amount"), debit = column("debit"), credit = column("credit")
         guard amount != nil || (debit != nil && credit != nil) else { return nil }
         return ColumnMapping(dateColumn: date, dateFormat: format, descriptionColumn: description, amountColumn: amount,
@@ -60,7 +67,7 @@ enum CloudWriter {
         with no time mentioned use that whole range. "Last month" is \(now.adding(-1).key). "This year" is \(now.year)-01 to \(last.key).
         """
         let reply = await Timeout.run(30) {
-            try? await CloudAI.complete(job: "Captions and summaries", system: system, user: question, json: true, maxTokens: 150, timeout: 25)
+            try? await CloudAI.complete(job: "Captions and summaries", system: system, user: question, json: true, maxTokens: 1_000, timeout: 25)
         }
         guard let reply, let o = CloudAI.object(from: reply),
               let metric = (o["metric"] as? String).flatMap({ SpendingQuery.Metric(rawValue: $0.lowercased()) }) else { return nil }

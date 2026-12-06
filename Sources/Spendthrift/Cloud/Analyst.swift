@@ -54,7 +54,10 @@ enum Discoverer {
         guard let reply, let list = CloudAI.object(from: reply)?["findings"] as? [[String: Any]] else { return nil }
         return list.compactMap { item in
             guard let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespaces), !title.isEmpty else { return nil }
-            let numbers = ((item["lines"] as? [Any]) ?? []).compactMap { ($0 as? Int) ?? ($0 as? Double).map(Int.init) }.filter { $0 >= 1 && $0 <= lines.count }
+            var seen = Set<Int>()
+            let numbers = ((item["lines"] as? [Any]) ?? [])
+                .compactMap { ($0 as? Int) ?? ($0 as? Double).map(Int.init) ?? ($0 as? String).flatMap(Int.init) }
+                .filter { $0 >= 1 && $0 <= lines.count && seen.insert($0).inserted }
             guard !numbers.isEmpty else { return nil }
             return Finding(title: title, detail: ((item["detail"] as? String) ?? "").trimmingCharacters(in: .whitespaces),
                            kind: (item["kind"] as? String) ?? "other", lines: numbers)

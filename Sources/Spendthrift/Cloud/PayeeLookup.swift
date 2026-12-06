@@ -98,14 +98,16 @@ enum Explainer {
 
         Reply with JSON only: {"name": "…", "category": "…", "new_category": false, "symbol": null}
         """
-        let user = "Statement text: \(Redactor.scrub(statementText))\nCurrently called: \(currentName)\nTypical amount: \(Money.format(abs(amount)))\nThe person says: \(said)"
+        let user = "Statement text: \(Redactor.scrub(statementText))\nCurrently called: \(currentName)\nTypical amount: \(Money.format(abs(amount)))\nThe person says: \(Redactor.scrub(said))"
         let reply = await Timeout.run(30) {
             try? await CloudAI.complete(job: "Explaining a charge", system: system, user: user, json: true, maxTokens: 2_000, timeout: 25)
         }
-        guard let reply, let o = CloudAI.object(from: reply), let category = (o["category"] as? String)?.trimmingCharacters(in: .whitespaces),
-              !category.isEmpty else { return nil }
+        guard let reply, let o = CloudAI.object(from: reply), let rawCategory = (o["category"] as? String)?.trimmingCharacters(in: .whitespaces),
+              !rawCategory.isEmpty else { return nil }
         let name = ((o["name"] as? String) ?? currentName).trimmingCharacters(in: .whitespaces)
-        let isNew = !existing.contains(category)
+        let matchedExisting = existing.first { $0.caseInsensitiveCompare(rawCategory) == .orderedSame }
+        let category = matchedExisting ?? rawCategory
+        let isNew = matchedExisting == nil
         return Verdict(name: name.isEmpty ? currentName : String(name.prefix(48)), category: category, isNew: isNew, symbol: o["symbol"] as? String)
     }
 }
@@ -149,11 +151,13 @@ enum WebLookup {
         guard let reply, let results = CloudAI.object(from: reply)?["results"] as? [[String: Any]] else { return [:] }
         var out: [String: CloudVerdict] = [:]
         for result in results {
-            guard let id = result["id"] as? Int, id >= 1, id <= items.count, (result["found"] as? Bool) == true,
+            let id = (result["id"] as? Int) ?? (result["id"] as? String).flatMap(Int.init)
+            guard let id, id >= 1, id <= items.count, (result["found"] as? Bool) == true,
                   let name = (result["name"] as? String)?.trimmingCharacters(in: .whitespaces), !name.isEmpty,
-                  let category = Category.pickable.first(where: { $0.rawValue == (result["category"] as? String) }) else { continue }
+                  let wanted = (result["category"] as? String)?.trimmingCharacters(in: .whitespaces),
+                  let category = Category.pickable.first(where: { $0.rawValue.caseInsensitiveCompare(wanted) == .orderedSame || $0.displayName.caseInsensitiveCompare(wanted) == .orderedSame }) else { continue }
             out[items[id - 1].key] = CloudVerdict(name: String(name.prefix(48)), category: category, confident: true,
-                                                  domain: (result["website"] as? String)?.lowercased())
+                                                  domain: LogoFinder.clean(result["website"] as? String))
         }
         return out
     }

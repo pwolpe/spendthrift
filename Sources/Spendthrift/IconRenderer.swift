@@ -4,6 +4,9 @@ import Vision
 /// Small picture helpers.
 enum IconRenderer {
     static func png(_ image: NSImage) -> Data? {
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+        }
         guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
         return rep.representation(using: .png, properties: [:])
     }

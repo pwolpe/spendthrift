@@ -10,6 +10,7 @@ final class AskArt {
 
     /// The picture for this sitting: the newest on file when the app opened. It does not change mid-sitting.
     let current: URL?
+    let currentAspect: CGFloat?
     @ObservationIgnored private var drawing = false
 
     private static let folder: URL = {
@@ -25,7 +26,11 @@ final class AskArt {
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
-    private init() { current = Self.onFile().first }
+    private init() {
+        let url = Self.onFile().first
+        current = url
+        currentAspect = url.flatMap(Decoding.aspect(of:))
+    }
 
     /// What the two of them might be up to while waiting for a question. One is picked at random.
     static let scenes = [
@@ -80,7 +85,7 @@ struct AskArtView: View {
                         .transition(.opacity)
                 }
             }
-            .frame(width: height * (Decoding.aspect(of: url) ?? 4.0 / 3.0), height: height)
+            .frame(width: height * (AskArt.shared.currentAspect ?? 4.0 / 3.0), height: height)
             .accessibilityHidden(true)
             .task {
                 let pixels = Decoding.pixels(for: height)

@@ -50,45 +50,89 @@ enum StoryFinder {
 
     /// Nil when the cloud couldn't be used. Each transaction lands in at most one story.
     static func find(_ lines: [Line]) async -> [Story]? {
-        guard CloudAI.isEnabled, lines.count >= 20 else { return [] }
+        guard CloudAI.isEnabled else { return nil }
+        guard lines.count >= 20 else { return [] }
         // Everything in one request when it fits (a holiday trip shouldn't be cut in two at New Year);
         // only a very long history is split, a calendar year at a time.
-        var stories: [Story] = []
-        var used: Set<UUID> = []
         let groups: [(key: String, value: [Line])] = lines.count <= 3_500
             ? [("all", lines)]
             : Dictionary(grouping: lines, by: { String($0.date.prefix(4)) }).sorted(by: { $0.key < $1.key })
-        for (_, year) in groups {
-            let numbered = year.sorted { $0.date < $1.date }
-            let listing = numbered.enumerated().map { i, l in
-                "\(i + 1) | \(l.date) | \(String(Redactor.scrub(l.text).prefix(60))) | \(String(format: "%.2f", l.amount)) | \(l.category)"
-            }.joined(separator: "\n")
-            let reply = await Timeout.run(600) {
-                try? await CloudAI.complete(job: "Finding trips", system: system, user: listing, json: true, maxTokens: 64_000, timeout: 590, effort: "medium")
-            }
-            if ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil {
-                print("DEBUG STORIES sent \(numbered.count) lines (\(listing.count) chars); reply \(reply?.count ?? -1) chars; ends: \(String((reply ?? "").suffix(80)).replacingOccurrences(of: "\n", with: " "))")
-            }
-            guard let reply, let found = CloudAI.object(from: reply)?["stories"] as? [[String: Any]] else { return nil }
-            for item in found {
-                guard let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespaces), !name.isEmpty,
-                      let numbers = item["lines"] as? [Any] else { continue }
-                let ids = numbers.compactMap { ($0 as? Int) ?? ($0 as? String).flatMap(Int.init) }
-                    .filter { (1...numbered.count).contains($0) }
-                    .map { numbered[$0 - 1].id }
-                    .filter { used.insert($0).inserted }
-                guard ids.count >= 2 else { continue }
-                let dates = numbered.filter { ids.contains($0.id) }.map(\.date).sorted()
-                let valid = { (s: Any?) -> String? in
-                    guard let s = s as? String, DateParsing.parse(s, format: "yyyy-MM-dd") != nil else { return nil }
-                    return String(s.prefix(10))
+
+        struct RawStory: Sendable {
+            let kind: Story.Kind
+            let name: String
+            let place: String?
+            let start: String?
+            let end: String?
+            let summary: String
+            let picked: [(id: UUID, date: String)]
+        }
+
+        var perGroup = [[RawStory]?](repeating: nil, count: groups.count)
+        let failed = await withTaskGroup(of: (Int, [RawStory]?).self) { group -> Bool in
+            var next = 0
+            func startNext() {
+                guard next < groups.count else { return }
+                let idx = next, year = groups[next].value
+                next += 1
+                group.addTask {
+                    let numbered = year.sorted { $0.date < $1.date }
+                    let listing = numbered.enumerated().map { i, l in
+                        "\(i + 1) | \(l.date) | \(String(Redactor.scrub(l.text).prefix(60))) | \(String(format: "%.2f", l.amount)) | \(l.category)"
+                    }.joined(separator: "\n")
+                    let reply = await Timeout.run(600) {
+                        try? await CloudAI.complete(job: "Finding trips", system: system, user: listing, json: true, maxTokens: 64_000, timeout: 590, effort: "medium")
+                    }
+                    if ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil {
+                        print("DEBUG STORIES sent \(numbered.count) lines (\(listing.count) chars); reply \(reply?.count ?? -1) chars; ends: \(String((reply ?? "").suffix(80)).replacingOccurrences(of: "\n", with: " "))")
+                    }
+                    guard let reply, let found = CloudAI.object(from: reply)?["stories"] as? [[String: Any]] else { return (idx, nil) }
+                    let valid = { (s: Any?) -> String? in
+                        guard let s = s as? String, DateParsing.parse(s, format: "yyyy-MM-dd") != nil else { return nil }
+                        return String(DateParsing.clean(s).prefix(10))
+                    }
+                    var list: [RawStory] = []
+                    for item in found {
+                        guard let name = (item["name"] as? String)?.trimmingCharacters(in: .whitespaces), !name.isEmpty,
+                              let numbers = item["lines"] as? [Any] else { continue }
+                        let picked = numbers.compactMap { ($0 as? Int) ?? ($0 as? String).flatMap(Int.init) }
+                            .filter { (1...numbered.count).contains($0) }
+                            .map { let l = numbered[$0 - 1]; return (id: l.id, date: l.date) }
+                        list.append(RawStory(kind: (item["kind"] as? String) == "event" ? .event : .trip,
+                                             name: String(name.prefix(60)),
+                                             place: (item["place"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                                             start: valid(item["start"]), end: valid(item["end"]),
+                                             summary: ((item["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                                             picked: picked))
+                    }
+                    return (idx, list)
                 }
-                stories.append(Story(kind: (item["kind"] as? String) == "event" ? .event : .trip,
-                                     name: String(name.prefix(60)),
-                                     place: (item["place"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-                                     start: valid(item["start"]) ?? dates.first ?? "", end: valid(item["end"]) ?? dates.last ?? "",
-                                     summary: ((item["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                                     entryIDs: ids))
+            }
+            for _ in 0..<min(3, groups.count) { startNext() }
+            for await (idx, list) in group {
+                guard let list else { group.cancelAll(); return true }
+                perGroup[idx] = list
+                startNext()
+            }
+            return false
+        }
+        guard !failed else { return nil }
+
+        var stories: [Story] = []
+        var used: Set<UUID> = []
+        for groupStories in perGroup.compactMap({ $0 }) {
+            for item in groupStories {
+                var ids: [UUID] = []
+                var firstDate: String? = nil, lastDate: String? = nil
+                for pair in item.picked where used.insert(pair.id).inserted {
+                    ids.append(pair.id)
+                    if firstDate == nil || pair.date < firstDate! { firstDate = pair.date }
+                    if lastDate == nil || pair.date > lastDate! { lastDate = pair.date }
+                }
+                guard ids.count >= 2 else { continue }
+                stories.append(Story(kind: item.kind, name: item.name, place: item.place,
+                                     start: item.start ?? firstDate ?? "", end: item.end ?? lastDate ?? "",
+                                     summary: item.summary, entryIDs: ids))
             }
         }
         return stories.sorted { $0.start > $1.start }

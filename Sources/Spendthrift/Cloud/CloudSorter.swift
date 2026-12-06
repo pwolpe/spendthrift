@@ -29,13 +29,19 @@ extension CloudSorter {
         async let second = sort(items, examples: examples)
         guard let a = await first else { return await second }
         guard let b = await second else { return a }
+        func pickDomain(_ a: String?, _ b: String?) -> String? {
+            if let a, !a.isEmpty { return a }
+            return b
+        }
         var out = a
         for (key, verdict) in a {
             guard let other = b[key] else { continue }
             if other.category != verdict.category {
                 // Prefer the reading that was itself unsure of nothing; either way, flag it.
                 let kept = verdict.confident || !other.confident ? verdict : other
-                out[key] = CloudVerdict(name: kept.name, category: kept.category, confident: false, domain: kept.domain ?? other.domain)
+                out[key] = CloudVerdict(name: kept.name, category: kept.category, confident: false, domain: pickDomain(kept.domain, other.domain))
+            } else if (verdict.domain ?? "").isEmpty, let found = other.domain, !found.isEmpty {
+                out[key] = CloudVerdict(name: verdict.name, category: verdict.category, confident: verdict.confident, domain: found)
             }
         }
         for (key, verdict) in b where out[key] == nil { out[key] = verdict }
@@ -69,9 +75,7 @@ enum LogoFinder {
             try? await CloudAI.complete(job: "Finding logos", system: system, user: listing, json: true, maxTokens: 60 * names.count + 3_000, timeout: 80)
         }
         guard let reply, let sites = CloudAI.object(from: reply)?["sites"] as? [[String: Any]] else { return nil }
-        var out: [String: String] = Dictionary(uniqueKeysWithValues: names.map { ($0, "") }.reduce(into: [(String, String)]()) { acc, pair in
-            if !acc.contains(where: { $0.0 == pair.0 }) { acc.append(pair) }
-        })
+        var out = Dictionary(names.map { ($0, "") }, uniquingKeysWith: { first, _ in first })
         for site in sites {
             guard let id = (site["id"] as? Int) ?? (site["id"] as? String).flatMap(Int.init), (1...names.count).contains(id) else { continue }
             out[names[id - 1]] = clean(site["domain"] as? String) ?? ""

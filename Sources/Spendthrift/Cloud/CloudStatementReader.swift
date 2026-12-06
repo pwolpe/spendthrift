@@ -63,38 +63,71 @@ enum CloudStatementReader {
             if current.count + line.count > 24_000, !current.isEmpty { chunks.append(current); current = "" }
             current += line.prefix(2_000) + "\n"
         }
-        if current.filter(\.isNumber).count >= 12 { chunks.append(current) }
+        if chunks.isEmpty || current.filter(\.isNumber).count >= 4 { chunks.append(current) }
         guard !chunks.isEmpty, chunks.count <= 12 else { return nil }
 
         let period = "Statement closing date: \(DateParsing.iso.string(from: closing)).\n\n"
+        struct ChunkPiece: Sendable {
+            var rows: [CanonicalRow]
+            var sums: [String: Double]
+            var totals: [(String, Double)]
+        }
+        var pieces = [ChunkPiece?](repeating: nil, count: chunks.count)
+        let failed = await withTaskGroup(of: (Int, ChunkPiece?).self) { group -> Bool in
+            var next = 0
+            func startNext() {
+                guard next < chunks.count else { return }
+                let idx = next, chunk = chunks[next]
+                next += 1
+                group.addTask {
+                    let reply = await Timeout.run(180) {
+                        try? await CloudAI.complete(job: job, system: system, user: period + chunk, json: true, maxTokens: 40_000, timeout: 170)
+                    }
+                    guard let reply, let object = CloudAI.object(from: reply) else { return (idx, nil) }
+                    var chunkRows: [CanonicalRow] = []
+                    var chunkSums: [String: Double] = [:]
+                    var chunkTotals: [(String, Double)] = []
+                    for t in (object["transactions"] as? [[String: Any]]) ?? [] {
+                        guard let dateText = t["date"] as? String, DateParsing.parse(dateText, format: "yyyy-MM-dd") != nil,
+                              let amount = (t["amount"] as? Double) ?? (t["amount"] as? String).flatMap(MoneyParsing.parse), amount != 0,
+                              let description = (t["description"] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                              description.filter(\.isLetter).count >= 2 else { continue }
+                        let out = ((t["direction"] as? String) ?? "out").lowercased() != "in"
+                        chunkRows.append(CanonicalRow(date: String(DateParsing.clean(dateText).prefix(10)), description: description,
+                                                      amount: ((out ? abs(amount) : -abs(amount)) * 100).rounded() / 100))
+                        if let section = (t["section"] as? String)?.lowercased(), !section.isEmpty { chunkSums[section, default: 0] += abs(amount) }
+                    }
+                    for total in (object["totals"] as? [[String: Any]]) ?? [] {
+                        guard let section = (total["section"] as? String)?.lowercased(),
+                              let amount = (total["amount"] as? Double) ?? (total["amount"] as? String).flatMap(MoneyParsing.parse) else { continue }
+                        chunkTotals.append((section.replacingOccurrences(of: "total ", with: ""), abs(amount)))
+                    }
+                    return (idx, ChunkPiece(rows: chunkRows, sums: chunkSums, totals: chunkTotals))
+                }
+            }
+            for _ in 0..<min(4, chunks.count) { startNext() }
+            for await (idx, piece) in group {
+                guard let piece else { group.cancelAll(); return true }
+                pieces[idx] = piece
+                startNext()
+            }
+            return false
+        }
+        guard !failed else { return nil }
         var rows: [CanonicalRow] = []
         var sums: [String: Double] = [:], totals: [String: Double] = [:]
-        for chunk in chunks {
-            let reply = await Timeout.run(180) {
-                try? await CloudAI.complete(job: job, system: system, user: period + chunk, json: true, maxTokens: 40_000, timeout: 170)
-            }
-            guard let reply, let object = CloudAI.object(from: reply) else { return nil }
-            for t in (object["transactions"] as? [[String: Any]]) ?? [] {
-                guard let dateText = t["date"] as? String, DateParsing.parse(dateText, format: "yyyy-MM-dd") != nil,
-                      let amount = (t["amount"] as? Double) ?? (t["amount"] as? String).flatMap(MoneyParsing.parse), amount != 0,
-                      let description = (t["description"] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
-                      description.filter(\.isLetter).count >= 2 else { continue }
-                let out = ((t["direction"] as? String) ?? "out").lowercased() != "in"
-                rows.append(CanonicalRow(date: String(dateText.prefix(10)), description: description,
-                                         amount: ((out ? abs(amount) : -abs(amount)) * 100).rounded() / 100))
-                if let section = (t["section"] as? String)?.lowercased(), !section.isEmpty { sums[section, default: 0] += abs(amount) }
-            }
-            for total in (object["totals"] as? [[String: Any]]) ?? [] {
-                guard let section = (total["section"] as? String)?.lowercased(),
-                      let amount = (total["amount"] as? Double) ?? (total["amount"] as? String).flatMap(MoneyParsing.parse) else { continue }
-                totals[section.replacingOccurrences(of: "total ", with: "")] = abs(amount)
-            }
+        for piece in pieces.compactMap({ $0 }) {
+            rows.append(contentsOf: piece.rows)
+            for (k, v) in piece.sums { sums[k, default: 0] += v }
+            for (k, v) in piece.totals { totals[k] = v }
         }
         guard !rows.isEmpty else { return nil }
         // Verified = at least one printed total matched and none disagreed.
+        let sortedSumKeys = sums.keys.sorted()
         var matched = 0, mismatched = 0
         for (section, printed) in totals {
-            guard let sum = sums.first(where: { $0.key.contains(section) || section.contains($0.key) })?.value else { continue }
+            let sum = sums[section] ?? sortedSumKeys.first(where: { $0.contains(section) || section.contains($0) }).flatMap { sums[$0] }
+            guard let sum else { continue }
             if abs(sum - printed) < 0.005 { matched += 1 } else { mismatched += 1 }
         }
         return Reading(rows: PDFStatement.removeInternalAdjustments(rows), verified: matched > 0 && mismatched == 0)

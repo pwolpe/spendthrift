@@ -131,8 +131,7 @@ enum AnswerEngine {
         let range = q.from == q.to ? q.from.title : "\(q.from.shortName) \(q.from.year == q.to.year ? "" : String(q.from.year) + " ")– \(q.to.title)"
         let wantsIncome = q.category == .income
         let matches = store.transactions.filter { t in
-            let m = Month(date: t.date)
-            guard m >= q.from, m <= q.to else { return false }
+            guard t.month >= q.from, t.month <= q.to else { return false }
             if let c = q.category { guard t.category == c else { return false } }
             else if !t.countsAsSpending { return false }
             if let p = q.place {
@@ -140,12 +139,13 @@ enum AnswerEngine {
             }
             return true
         }
-        let total = matches.reduce(0) { $0 + (wantsIncome ? abs($1.amount) : $1.amount) }
+        let signed = { (t: Transaction) in wantsIncome ? -t.amount : t.amount }
+        let total = matches.reduce(0) { $0 + signed($1) }
         let what = [q.category.map { "on \($0.displayName)" }, q.place.map { "at \($0.capitalized)" }].compactMap { $0 }.joined(separator: " ")
         let verb = wantsIncome ? "You received" : "You spent"
 
         func txRows(_ list: [Transaction]) -> [(String, String, String, Category?)] {
-            list.map { ($0.merchant, $0.date.formatted(.dateTime.month(.abbreviated).day().year()), Money.format($0.amount), $0.category) }
+            list.map { ($0.merchant, $0.date.formatted(.dateTime.month(.abbreviated).day().year()), Money.format(signed($0)), $0.category) }
         }
 
         return tidy(compose())
@@ -161,7 +161,7 @@ enum AnswerEngine {
         case .total:
             return Answer(question: question, query: q,
                           headline: "\(verb) \(Money.format(total)) \(what) in \(range).".replacingOccurrences(of: "  ", with: " "),
-                          rows: txRows(Array(matches.sorted { $0.amount > $1.amount }.prefix(5))))
+                          rows: txRows(Array(matches.sorted { signed($0) > signed($1) }.prefix(5))))
         case .count:
             return Answer(question: question, query: q,
                           headline: "\(matches.count) \(matches.count == 1 ? "transaction" : "transactions") \(what) in \(range), \(Money.format(total)) in all.",
@@ -172,16 +172,16 @@ enum AnswerEngine {
                                                     : "Here's what I found \(what) in \(range): \(matches.count) for \(Money.format(total)).",
                           rows: txRows(Array(matches.sorted { $0.date > $1.date }.prefix(12))))
         case .monthlyAverage:
-            let monthCount = max(1, store.months.filter { $0 >= q.from && $0 <= q.to }.count)
+            let rangeMonths = store.months.filter { $0 >= q.from && $0 <= q.to }
+            let monthCount = max(1, rangeMonths.count)
+            var byMonth: [Month: Double] = [:]
+            for t in matches { byMonth[t.month, default: 0] += signed(t) }
             return Answer(question: question, query: q,
                           headline: "On average, \(Money.format(total / Double(monthCount))) a month \(what) (\(range)).",
-                          rows: store.months.filter { $0 >= q.from && $0 <= q.to }.map { m in
-                              let t = matches.filter { Month(date: $0.date) == m }.reduce(0) { $0 + $1.amount }
-                              return (m.title, "", Money.format(t), nil)
-                          })
+                          rows: rangeMonths.map { m in (m.title, "", Money.format(byMonth[m] ?? 0), nil) })
         case .topPlaces:
             let grouped = Dictionary(grouping: matches, by: \.merchant)
-                .map { (name: $0.key, total: $0.value.reduce(0) { $0 + $1.amount }, count: $0.value.count, cat: $0.value[0].category) }
+                .map { (name: $0.key, total: $0.value.reduce(0) { $0 + signed($1) }, count: $0.value.count, cat: $0.value[0].category) }
                 .sorted { $0.total > $1.total }.prefix(8)
             return Answer(question: question, query: q,
                           headline: grouped.first.map { "\($0.name) is your top payee \(what) in \(range), at \(Money.format($0.total))." }
@@ -189,7 +189,7 @@ enum AnswerEngine {
                           rows: grouped.map { ($0.name, $0.count == 1 ? "1 visit" : "\($0.count) visits", Money.format($0.total), $0.cat) })
         case .topCategories:
             let grouped = Dictionary(grouping: matches, by: \.category)
-                .map { (cat: $0.key, total: $0.value.reduce(0) { $0 + $1.amount }) }
+                .map { (cat: $0.key, total: $0.value.reduce(0) { $0 + signed($1) }) }
                 .sorted { $0.total > $1.total }
             return Answer(question: question, query: q,
                           headline: grouped.first.map { "\($0.cat.displayName) was your biggest category in \(range), at \(Money.format($0.total))." }
@@ -217,6 +217,7 @@ struct AskView: View {
     @State private var pending: String?
     private var thinking: Bool { pending != nil }
     @State private var turns: [ChatAnalyst.Turn] = []
+    @State private var askTask: Task<Void, Never>?
     @FocusState private var focused: Bool
 
     /// Questions proposed from what the app has found lately; until some are written, a few that suit anyone.
@@ -240,9 +241,13 @@ struct AskView: View {
                 Text("Ask").font(.system(size: 20, weight: .bold, design: .serif))
                 Text("ABOUT YOUR MONEY").font(Theme.mono(9.5, .semibold)).tracking(1.2).foregroundStyle(.secondary)
                 Spacer()
-                if !answers.isEmpty {
-                    Button("Start Over") { withAnimation(.snappy) { answers = []; turns = [] } }
-                        .buttonStyle(.borderless).font(.callout)
+                if !answers.isEmpty || pending != nil {
+                    Button("Start Over") {
+                        askTask?.cancel()
+                        askTask = nil
+                        withAnimation(.snappy) { answers = []; turns = []; pending = nil }
+                    }
+                    .buttonStyle(.borderless).font(.callout)
                 }
                 Button { withAnimation(.snappy(duration: 0.25)) { store.showsAsk = false } } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
@@ -313,6 +318,11 @@ struct AskView: View {
         .onAppear {
             if answers.isEmpty, let q = DebugHooks.askQuestion { store.showsAsk = true; question = q; ask() }
         }
+        .onDisappear {
+            askTask?.cancel()
+            askTask = nil
+            pending = nil
+        }
         .onChange(of: store.showsAsk) { focused = store.showsAsk }
     }
 
@@ -366,16 +376,22 @@ struct AskView: View {
         let q = question.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty, !thinking else { return }
         question = ""
+        askTask?.cancel()
         withAnimation(.snappy(duration: 0.2)) { pending = q }
-        Task {
+        askTask = Task {
             // With the cloud model this is a conversation; otherwise one question at a time, on the Mac.
             if let (answer, turn) = await ChatAnalyst.answer(q, history: turns, store: store) {
+                guard !Task.isCancelled else { return }
                 turns.append(turn)
+                askTask = nil
                 withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) { answers.append(answer.prepared()); pending = nil }
                 return
             }
+            guard !Task.isCancelled else { return }
             let query = await QueryParser.parse(q, months: store.months)
+            guard !Task.isCancelled else { return }
             let answer = AnswerEngine.answer(q, query: query, store: store)
+            askTask = nil
             withAnimation(.snappy) { answers.append(answer.prepared()); pending = nil }
         }
     }
@@ -443,9 +459,13 @@ enum Drill {
         if let exact = Month(key: text) { return exact }
         let cleaned = text.replacingOccurrences(of: "’", with: "").replacingOccurrences(of: "'", with: "").replacingOccurrences(of: ",", with: "")
         let parts = cleaned.split(separator: " ").map(String.init)
-        let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-        guard let first = parts.first, first.count >= 3, let index = names.firstIndex(of: String(first.lowercased().prefix(3))),
-              first.allSatisfy(\.isLetter) else { return nil }
+        let shortNames = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        let fullNames = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+        guard let first = parts.first?.lowercased(), first.allSatisfy(\.isLetter) else { return nil }
+        let index: Int? = shortNames.firstIndex(of: first)
+            ?? fullNames.firstIndex(of: first)
+            ?? (first == "sept" ? 8 : nil)
+        guard let index else { return nil }
         if parts.count >= 2, var year = Int(parts[1]) {
             if year < 100 { year += 2000 }
             return Month(year: year, month: index + 1)

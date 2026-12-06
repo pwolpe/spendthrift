@@ -42,23 +42,50 @@ enum Decisions {
     /// The decision model used unless a caller names another (only the benchmark does).
     static let standard = Models.decision
 
+    private enum Outcome {
+        case answered([String: Answer])
+        case failed
+        case fatal
+    }
+
     /// Asks every question about one state. Nil when there is no key, no connection, or the model refused.
     static func ask(job: String, model: String = standard, state: String, questions: [String: Question]) async -> [String: Answer]? {
-        guard let key = CloudKey.load(), let url = URL(string: "https://openrouter.ai/api/alpha/decisions") else { return nil }
+        if case .answered(let answers) = await askOutcome(job: job, model: model, state: state, questions: questions) {
+            return answers
+        }
+        return nil
+    }
+
+    private static func askOutcome(job: String, model: String, state: String, questions: [String: Question]) async -> Outcome {
+        guard let key = CloudKey.load(), let url = URL(string: "https://openrouter.ai/api/alpha/decisions") else { return .fatal }
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["model": model, "state": state, "questions": questions.mapValues(\.body)])
         for attempt in 0..<3 {
-            if attempt > 0 { try? await Task.sleep(for: .milliseconds(600 * attempt)) }
-            guard let (data, response) = try? await URLSession.shared.data(for: request) else { continue }
+            if Task.isCancelled { return .failed }
+            if attempt > 0 {
+                do { try await Task.sleep(for: .milliseconds(600 * attempt)) } catch { return .failed }
+            }
+            guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+                if Task.isCancelled { return .failed }
+                continue
+            }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 || status == 403 {
+                await CloudStatus.shared.note(error: .badKey)
+                return .fatal
+            }
+            if status == 402 {
+                await CloudStatus.shared.note(error: .outOfCredit)
+                return .fatal
+            }
             if status == 429 || status >= 500 { continue }
             guard status == 200, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let answers = object["answers"] as? [String: Any] else { return nil }
+                  let answers = object["answers"] as? [String: Any] else { return .failed }
             CloudSpend.note(job: job, model: model, usage: object["usage"] as? [String: Any])
-            return answers.compactMapValues { raw in
+            return .answered(answers.compactMapValues { raw in
                 guard let raw = raw as? [String: Any] else { return nil }
                 var answer = Answer()
                 answer.yes = number(raw["noul"])
@@ -66,9 +93,9 @@ enum Decisions {
                 answer.confidence = number(raw["confidence"])
                 answer.probabilities = (raw["probabilities"] as? [String: Any])?.compactMapValues(number) ?? [:]
                 return answer
-            }
+            })
         }
-        return nil
+        return .failed
     }
 
     /// The same questions asked of many states, a dozen at a time. Results are keyed as the states were.
@@ -76,17 +103,26 @@ enum Decisions {
                        atOnce: Int = 12) async -> [String: [String: Answer]] {
         var out: [String: [String: Answer]] = [:]
         let work = Array(states)
-        await withTaskGroup(of: (String, [String: Answer]?).self) { group in
+        await withTaskGroup(of: (String, Outcome).self) { group in
             var next = 0
+            var stopped = false
             func start() {
-                guard next < work.count else { return }
+                guard !stopped, next < work.count else { return }
                 let (id, state) = work[next]; next += 1
-                group.addTask { (id, await ask(job: job, model: model, state: state, questions: questions)) }
+                group.addTask { (id, await askOutcome(job: job, model: model, state: state, questions: questions)) }
             }
             for _ in 0..<atOnce { start() }
-            for await (id, answers) in group {
-                if let answers { out[id] = answers }
-                start()
+            for await (id, outcome) in group {
+                switch outcome {
+                case .answered(let answers):
+                    out[id] = answers
+                    start()
+                case .failed:
+                    start()
+                case .fatal:
+                    stopped = true
+                    group.cancelAll()
+                }
             }
         }
         return out

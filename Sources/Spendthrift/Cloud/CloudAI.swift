@@ -85,7 +85,8 @@ enum CloudAI {
 
         var lastError: CloudError = .unreachable
         for attempt in 0..<2 {
-            if attempt > 0 { try? await Task.sleep(for: .seconds(2)) }
+            try Task.checkCancellation()
+            if attempt > 0 { try await Task.sleep(for: .seconds(2)) }
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -109,9 +110,14 @@ enum CloudAI {
                 default: lastError = .server(status)
                 }
                 break
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+                throw CancellationError()
             } catch let error as CloudError {
                 lastError = error; break
             } catch {
+                if Task.isCancelled { throw CancellationError() }
                 lastError = .unreachable
             }
         }
@@ -129,7 +135,7 @@ enum CloudAI {
     /// A tiny request to prove the key works.
     static func test() async -> String? {
         do {
-            _ = try await complete(job: "Checking the key", system: "Reply with the single word OK.", user: "Hello", json: false, maxTokens: 5, timeout: 30)
+            _ = try await complete(job: "Checking the key", system: "Reply with the single word OK.", user: "Hello", json: false, maxTokens: 256, timeout: 30)
             return nil
         } catch {
             return (error as? LocalizedError)?.errorDescription ?? "Something went wrong."
@@ -160,7 +166,7 @@ final class CloudStatus {
         default: break
         }
     }
-    func refreshKey() { hasKey = CloudKey.exists; if !hasKey { lastError = nil } }
+    func refreshKey() { hasKey = CloudKey.exists; stopped = nil; lastError = nil }
 }
 
 /// The OpenRouter key lives in a private file in the data folder: never in the app, the library file, or a backup.
@@ -201,6 +207,7 @@ enum CloudKey {
         do {
             try data.write(to: file, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try? FileManager.default.removeItem(at: dotFile)
             cached = .some(trimmed)
             return true
         } catch {

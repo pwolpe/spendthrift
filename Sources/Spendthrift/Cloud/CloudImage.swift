@@ -17,6 +17,12 @@ enum CloudImage {
     /// The best image model on offer today. Image models improve every few months, so rather than
     /// name one here for good, the app reads what's available and has the writing model choose.
     static func bestModel() async -> String {
+        let checkedKey = "cloudImageModelCheckedAt"
+        let lastChecked = UserDefaults.standard.double(forKey: checkedKey)
+        if lastChecked > 0, Date.now.timeIntervalSince1970 - lastChecked < 7 * 86_400,
+           UserDefaults.standard.string(forKey: "cloudImageModel") != nil {
+            return model
+        }
         guard let url = URL(string: "https://openrouter.ai/api/v1/models"),
               let (data, _) = try? await URLSession.shared.data(from: url),
               let all = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["data"] as? [[String: Any]] else { return model }
@@ -46,9 +52,12 @@ enum CloudImage {
         }
         if let reply, let choice = CloudAI.object(from: reply)?["model"] as? String, ids.contains(choice) {
             model = choice
+            UserDefaults.standard.set(Date.now.timeIntervalSince1970, forKey: checkedKey)
             return choice
         }
-        return ids.contains(model) ? model : defaultModel
+        let fallback = ids.contains(model) ? model : defaultModel
+        if reply != nil { UserDefaults.standard.set(Date.now.timeIntervalSince1970, forKey: checkedKey) }
+        return fallback
     }
 
     struct Scene: Sendable {
@@ -76,6 +85,7 @@ enum CloudImage {
 
     /// One sentence saying what is going on in the picture, and the dry line printed under it.
     static func scene(merchant: String, category: String, amount: Double, cast: [String] = ["Tony"], trip: String? = nil, tripPlace: String? = nil) async -> Scene? {
+        guard !cast.isEmpty else { return nil }
         let system = """
         You design the picture at the top of Spendthrift, a playful personal budgeting app starring two friends, \
         Tony and Paul. Each picture is a cartoon of one or both of them in a Walter Mitty daydream: an ordinary purchase he really made, \
@@ -215,7 +225,7 @@ enum CloudImage {
               let images = message["images"] as? [[String: Any]],
               let url = (images.first?["image_url"] as? [String: Any])?["url"] as? String,
               let comma = url.firstIndex(of: ","),
-              let picture = Data(base64Encoded: String(url[url.index(after: comma)...])) else { return nil }
+              let picture = Data(base64Encoded: String(url[url.index(after: comma)...]), options: .ignoreUnknownCharacters) else { return nil }
         return picture
     }
 }
@@ -255,7 +265,11 @@ extension CloudImage {
               let text = message["content"] as? String, let o = CloudAI.object(from: text) else { return nil }
         let digits = { (s: String) in s.filter { $0.isNumber } }
         let letters = { (s: String) in String(s.uppercased().filter { $0.isLetter }) }
-        let total = digits((o["total"] as? String) ?? ""), name = letters((o["merchant"] as? String) ?? "")
+        let rawTotal = (o["total"] as? String)
+            ?? (o["total"] as? Double).map { String(format: "%.2f", $0) }
+            ?? (o["total"] as? Int).map(String.init)
+            ?? ""
+        let total = digits(rawTotal), name = letters((o["merchant"] as? String) ?? "")
         let wanted = letters(receipt.heading)
         // The reader often runs the first two lines together ("HUMM Dining"), so the name need only lead.
         let nameRight = !wanted.isEmpty && (name.hasPrefix(wanted) || (name.count >= 4 && wanted.hasPrefix(name) && name.count * 10 >= wanted.count * 7))

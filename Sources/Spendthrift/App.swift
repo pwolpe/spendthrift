@@ -40,7 +40,7 @@ struct SpendthriftApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Files dropped on the Dock icon (or opened with Spendthrift).
     func application(_ application: NSApplication, open urls: [URL]) {
-        Task { @MainActor in
+        Library.whenPreloaded {
             BudgetStore.shared.importFiles(urls)
             NSApp.activate()
         }

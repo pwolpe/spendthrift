@@ -63,7 +63,8 @@ final class CloudSpend {
 
     /// The last `span` days (1 = today), one line per job and model, dearest first.
     func lines(days span: Int) -> [Line] {
-        let from = DateParsing.iso.string(from: Date.now.addingTimeInterval(-Double(span - 1) * 86_400))
+        let start = Calendar.current.date(byAdding: .day, value: -(span - 1), to: .now) ?? .now
+        let from = DateParsing.iso.string(from: start)
         var sum: [String: Tally] = [:]
         for (day, jobs) in days where day >= from {
             for (key, t) in jobs {

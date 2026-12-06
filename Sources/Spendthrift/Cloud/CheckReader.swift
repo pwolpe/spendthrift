@@ -19,11 +19,19 @@ enum CheckReader {
         var confident: Bool
     }
 
+    private static let checkPageRE = try! NSRegularExpression(pattern: #"(?i)check images|check ?# ?\d+ +date +\d|#0{3,}\d+ +\$[\d,]+\.\d\d"#)
+    private static let sensitiveNumberRE = try! NSRegularExpression(pattern: #"\b\d{3}-?\d{2}-?\d{4}\b|\b\d{8,}\b"#)
+
+    private static func stripSensitive(_ s: String) -> String {
+        sensitiveNumberRE.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// The pages of a statement that show check pictures (their captions are text: "Check # 109 Date … Amount …").
     static func picturePages(of document: PDFDocument) -> [PDFPage] {
         (0..<min(document.pageCount, 60)).compactMap { document.page(at: $0) }.filter { page in
             guard let text = page.string else { return false }
-            return text.range(of: #"(?i)check images|check ?# ?\d+ +date +\d|#0{3,}\d+ +\$[\d,]+\.\d\d"#, options: .regularExpression) != nil
+            return checkPageRE.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
         }.prefix(4).map { $0 }
     }
 
@@ -78,10 +86,11 @@ enum CheckReader {
             let number = ((item["number"] as? String) ?? (item["number"] as? Int).map(String.init) ?? "").filter(\.isNumber)
             let trimmed = String(number.drop(while: { $0 == "0" }))
             guard !trimmed.isEmpty, let amount = (item["amount"] as? Double) ?? (item["amount"] as? String).flatMap(MoneyParsing.parse),
-                  let payee = (item["payee"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), payee.filter(\.isLetter).count >= 2 else { return nil }
+                  let rawPayee = item["payee"] as? String else { return nil }
             // Belt and braces: nothing shaped like a Social Security or account number is kept.
-            let memo = ((item["memo"] as? String) ?? "").replacingOccurrences(of: #"\b\d{3}-?\d{2}-?\d{4}\b|\b\d{8,}\b"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let payee = stripSensitive(rawPayee)
+            guard payee.filter(\.isLetter).count >= 2 else { return nil }
+            let memo = stripSensitive((item["memo"] as? String) ?? "")
             let category = (item["category"] as? String).flatMap { wanted in Category.pickable.first { $0.rawValue.caseInsensitiveCompare(wanted) == .orderedSame } }
             return Check(number: trimmed, amount: abs(amount), payee: String(payee.prefix(60)), memo: String(memo.prefix(80)),
                          category: category, confident: (item["confident"] as? Bool) ?? false)

@@ -31,8 +31,9 @@ enum Compositor {
             ctx.drawRadialGradient(vignette, startCenter: CGPoint(x: size / 2, y: size / 2), startRadius: 0,
                                    endCenter: CGPoint(x: size / 2, y: size / 2), endRadius: size * 0.75, options: [.drawsAfterEndLocation])
         } else {
+            let light = (tint.usingColorSpace(.sRGB)?.blended(withFraction: 0.55, of: .white) ?? tint).cgColor
             let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                               colors: [tint.blended(withFraction: 0.55, of: .white)!.cgColor, tint.cgColor] as CFArray, locations: [0, 1])!
+                               colors: [light, tint.cgColor] as CFArray, locations: [0, 1])!
             ctx.drawRadialGradient(g, startCenter: CGPoint(x: size * 0.45, y: size * 0.65), startRadius: 0,
                                    endCenter: CGPoint(x: size * 0.45, y: size * 0.65), endRadius: size * 0.9, options: [.drawsAfterEndLocation])
         }
