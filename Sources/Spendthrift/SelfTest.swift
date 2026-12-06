@@ -881,6 +881,25 @@ enum SelfTest {
 
     private static func books(_ store: BudgetStore) {
         let near = { (a: Double, b: Double) in abs(a - b) < 0.01 }
+        do {
+            let all = store.transactions
+            let export = CashflowExport.build(all, accounts: store.library.accounts.map { (id: $0.id, name: $0.name) }, periodEnds: [:])
+            let spent = all.filter(\.countsAsSpending).reduce(0) { $0 + $1.amount }
+            let since = Calendar.current.date(byAdding: .month, value: -CashflowExport.lineMonths, to: .now) ?? .distantPast
+            let deposits = -all.filter { $0.isIncome && $0.amount < 0 && $0.date >= since }.reduce(0) { $0 + $1.amount }
+            let earned = -all.filter(\.isIncome).reduce(0) { $0 + $1.amount }
+            let monthKeys = export.months.map(\.month)
+            check("cashflow export: the months' spending is every spending line, income lines are every Income deposit, and no month is skipped",
+                  abs(export.months.reduce(0) { $0 + $1.spending } - spent) < 0.01 * Double(max(export.months.count, 1))
+                  && abs(export.income_lines.reduce(0) { $0 + $1.amount } - deposits) < 0.01 * Double(max(export.income_lines.count, 1))
+                  && abs(export.months.reduce(0) { $0 + $1.income } - earned) < 0.01 * Double(max(export.months.count, 1))
+                  && export.months.allSatisfy { m in abs(m.spending_by_category.values.reduce(0, +) - m.spending) < 0.01 * Double(max(m.spending_by_category.count, 1)) }
+                  && monthKeys == monthKeys.sorted() && Set(monthKeys).count == monthKeys.count
+                  && monthKeys.count == (all.map(\.month).min().flatMap { a in all.map(\.month).max().map { b in
+                      (Calendar.current.dateComponents([.month], from: a.firstDay, to: b.firstDay).month ?? 0) + 1 } } ?? 0)
+                  && export.large_charges.allSatisfy { $0.amount >= CashflowExport.largeCharge }
+                  && export.accounts.allSatisfy { a in store.library.accounts.contains { $0.name == a.name && $0.apart == nil } })
+        }
         check("ask: the findings questions are written from are there, and say nothing when nothing has changed",
               store.askIdeaFacts().count >= 3 && store.askIdeaFacts() == store.askIdeaFacts())
         check("orders: with card charges on file, an order with none is explained by its date",

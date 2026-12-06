@@ -103,6 +103,11 @@ scripts/test.sh     # builds, then the app checks itself, offline
 **Data** lives in `~/Library/Application Support/Spendthrift/` (`library.json`, `orders.json`, daily
 `Backups/`, `Statements/` as added, `Pictures/`). To move to another Mac, copy the folder.
 
+After every change the app also writes `Exports/cashflow.json` there: each month's spending (by
+category), taxes, income and investment income, plus the last 36 months' income deposits and charges
+of $2,500 or more, for another program on this Mac to read. It is a local file only: it never leaves
+the Mac, and accounts kept apart are not in it.
+
 **Code map**
 
 | Where | What it does |

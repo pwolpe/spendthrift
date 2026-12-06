@@ -144,6 +144,7 @@ final class BudgetStore {
     @ObservationIgnored var autoAttempted: Set<URL> = []
     @ObservationIgnored var downloadsWatcher: DispatchSourceFileSystemObject?
     @ObservationIgnored var downloadsDebounce: Task<Void, Never>?
+    @ObservationIgnored private var cashflowWrite: Task<Void, Never>?
     @ObservationIgnored var relearnKeys: Set<String> = []
     @ObservationIgnored var relearnTask: Task<Void, Never>?
     @ObservationIgnored var lastImport: (entries: Set<UUID>, accounts: Set<UUID>, hashes: Set<String>)?
@@ -408,6 +409,27 @@ final class BudgetStore {
             items.append(ReviewItem(key: key, info: info, count: txns.count, total: txns.reduce(0) { $0 + $1.amount }))
         }
         reviewItems = items.sorted { abs($0.total) > abs($1.total) }
+        writeCashflow()
+    }
+
+    /// Keeps `Exports/cashflow.json` in step with the library (see `CashflowExport`). Several rebuilds in
+    /// a row write once, off the main thread.
+    private func writeCashflow() {
+        guard ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] == nil else { return }
+        let list = transactions
+        let accounts = library.accounts.map { (id: $0.id, name: $0.name) }
+        var ends: [UUID: String] = [:]
+        for s in library.sources ?? [] {
+            guard let id = s.accountID, let end = s.periodEnd, !end.isEmpty else { continue }
+            if end > ends[id, default: ""] { ends[id] = end }
+        }
+        let url = CashflowExport.url(in: paths)
+        cashflowWrite?.cancel()
+        cashflowWrite = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            try? CashflowExport.write(CashflowExport.build(list, accounts: accounts, periodEnds: ends), to: url)
+        }
     }
 
     // MARK: - Toasts
