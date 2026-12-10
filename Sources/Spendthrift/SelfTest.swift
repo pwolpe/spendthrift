@@ -572,6 +572,84 @@ enum SelfTest {
                   && rb.facts.joined(separator: "\n").contains("cluster")
                   && ChatAnalyst.numbersAreGrounded(rb.fallback, in: rb.facts.joined(separator: "\n")))
         }
+
+        // 20. PDF hardening: hyphenated/ISO/day-first dates, spaced CR/DR, columnar Deposits/Withdrawals,
+        // two-column gutter detection, regional bank issuer priority, garbled-font check, boilerplate stripping.
+        do {
+            let diverseDates = """
+            Purchases
+            10-14 COFFEE SHOP $5.50
+            2026-10-15 HARDWARE STORE 42.00
+            16 Oct 2026 BOOKSHOP 18.25
+            17-Oct-2026 REFUND SHOP 12.34 CR
+            """
+            let parsedDiverse = PDFStatement.parseLines(diverseDates, closing: day("2026-10-31"))
+            check("pdf: parses hyphenated, ISO, day-first dates and spaced CR",
+                  parsedDiverse.rows.count == 4
+                  && parsedDiverse.rows[0].date == "2026-10-14" && abs(parsedDiverse.rows[0].amount - 5.50) < 0.01
+                  && parsedDiverse.rows[1].date == "2026-10-15" && abs(parsedDiverse.rows[1].amount - 42.00) < 0.01
+                  && parsedDiverse.rows[2].date == "2026-10-16" && abs(parsedDiverse.rows[2].amount - 18.25) < 0.01
+                  && parsedDiverse.rows[3].date == "2026-10-17" && abs(parsedDiverse.rows[3].amount + 12.34) < 0.01)
+
+            let columnarChecking = """
+            Date        Description                        Deposits        Withdrawals     Ending Balance
+            10/01       PAYROLL DIRECT DEP                 3,200.00                        8,200.00
+            10/03       CITY APARTMENTS RENT                               2,100.00        6,100.00
+            10/05       WHOLE FOODS MARKET                                 145.60          5,954.40
+            """
+            let colParsed = PDFStatement.parseColumnarChecking(columnarChecking, closing: day("2026-10-31"))
+            check("pdf: columnar checking separates Deposits vs Withdrawals and ignores Balance",
+                  colParsed?.rows.count == 3
+                  && abs((colParsed?.rows[0].amount ?? 0) + 3200.0) < 0.01
+                  && abs((colParsed?.rows[1].amount ?? 0) - 2100.0) < 0.01
+                  && abs((colParsed?.rows[2].amount ?? 0) - 145.60) < 0.01)
+
+            let twoColFrags: [PDFStatement.PageFragment] = (0..<8).flatMap { i in
+                let y = CGFloat(700 - i * 16)
+                return [
+                    PDFStatement.PageFragment(y: y, x: 40, maxX: 250, h: 10, text: "10/0\(i + 1) LEFT COLUMN SHOP"),
+                    PDFStatement.PageFragment(y: y, x: 340, maxX: 560, h: 10, text: "10/1\(i + 1) RIGHT COLUMN SHOP"),
+                ]
+            }
+            let normalTableFrags: [PDFStatement.PageFragment] = (0..<8).flatMap { i in
+                let y = CGFloat(700 - i * 16)
+                return [
+                    PDFStatement.PageFragment(y: y, x: 40, maxX: 250, h: 10, text: "10/0\(i + 1) NORMAL TABLE MERCHANT"),
+                    PDFStatement.PageFragment(y: y, x: 500, maxX: 560, h: 10, text: "$42.50"),
+                ]
+            }
+            check("pdf: splitTwoColumns splits true 2-column pages and never splits normal tables",
+                  PDFStatement.splitTwoColumns(twoColFrags, pageWidth: 612) != nil
+                  && PDFStatement.splitTwoColumns(normalTableFrags, pageWidth: 612) == nil)
+
+            let regionalCU = """
+            FIRST NORTHERN CREDIT UNION
+            Statement Period: 2026-10-01 to 2026-10-31
+            Checking Account Summary
+            10/15 CHASE CARD AUTOPAY 500.00
+            """
+            check("pdf: regional credit union header is not overridden by Chase payment line",
+                  PDFStatement.detectIssuer(regionalCU) == nil
+                  && PDFStatement.statementPeriod(regionalCU) != nil)
+
+            let garbled = String(repeating: "\u{FFFD}\u{E001}#$", count: 15)
+            check("pdf: pageTextLooksGarbled catches broken font encodings and accepts clean text",
+                  PDFStatement.pageTextLooksGarbled(garbled)
+                  && !PDFStatement.pageTextLooksGarbled("Statement Closing Date: October 31, 2026. Beginning Balance $1,234.56."))
+
+            let legalFiller = (0..<95).map { "Terms and conditions paragraph \($0) without dates or money." }.joined(separator: "\n")
+            let realChunk = "\n10/14 CORNER MARKET $24.50\n"
+            let stripped = CloudStatementReader.stripBoilerplate(legalFiller + realChunk)
+            check("pdf: stripBoilerplate drops legal filler while preserving transaction lines",
+                  stripped.contains("CORNER MARKET") && stripped.count < legalFiller.count)
+        }
+
+        // 21. Generic account owner inference (solo name vs Joint).
+        check("accounts: inferOwner returns first name for solo holder and Joint for multiple holders",
+              BudgetStore.inferOwner(from: ["JESSICA SMITH"]) == "Jessica"
+              && BudgetStore.inferOwner(from: ["PAUL SMITH & JESSICA SMITH"]) == "Joint"
+              && BudgetStore.inferOwner(from: ["DR. ALEX MERCER"]) == "Alex"
+              && BudgetStore.inferOwner(from: []) == nil)
     }
 
     // MARK: Reading what a bank hands over
@@ -1780,6 +1858,31 @@ enum SelfTest {
             store.library.merchants[t.merchantKey]?.confirmed = prevConfirmed
             store.changed()
             check("bulk confirm can be undone via toast", confirmedNow && unconfirmedAgain)
+        }
+
+        // Generic account ownership: exact-match filtering across TransactionFilter and CashFlowData.
+        if store.accounts.count >= 2 {
+            let a0 = store.accounts[0], a1 = store.accounts[1]
+            let prev0 = a0.owner, prev1 = a1.owner
+            store.setAccountOwner(a0.id, owner: "Alice")
+            store.setAccountOwner(a1.id, owner: "Joint")
+            let ownersOrder = store.accountOwners
+            let aliceRows = store.filteredTransactions(TransactionFilter(owner: "Alice"), search: "")
+            let jointRows = store.filteredTransactions(TransactionFilter(owner: "Joint"), search: "")
+            let aliceOnly = !aliceRows.isEmpty && aliceRows.allSatisfy { $0.accountID == a0.id }
+            let jointOnly = !jointRows.isEmpty && jointRows.allSatisfy { $0.accountID == a1.id }
+            let jointLast = ownersOrder.last == "Joint" && ownersOrder.contains("Alice")
+            if let lastM = store.months.last {
+                let cfAll = CashFlowData(store: store, month: lastM)
+                let cfAlice = CashFlowData(store: store, month: lastM, owner: "Alice")
+                let expectedAliceSpend = store.spending(in: lastM).filter { $0.accountID == a0.id }.reduce(0) { $0 + $1.amount }
+                check("account owner: exact-match filtering works across Transactions and CashFlowData",
+                      jointLast && aliceOnly && jointOnly && abs(cfAlice.spending - expectedAliceSpend) < 0.01 && cfAlice.spending <= cfAll.spending + 0.01)
+            } else {
+                check("account owner: exact-match filtering works across Transactions and CashFlowData", jointLast && aliceOnly && jointOnly)
+            }
+            store.setAccountOwner(a0.id, owner: prev0)
+            store.setAccountOwner(a1.id, owner: prev1)
         }
 
         let before = store.transactions.count, accountsBefore = store.accounts.count

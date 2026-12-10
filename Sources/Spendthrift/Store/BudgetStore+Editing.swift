@@ -256,6 +256,7 @@ extension BudgetStore {
         if let c = f.category { list = list.filter { $0.category == c } }
         if let m = f.month { list = list.filter { $0.month == m } }
         if let a = f.accountID { list = list.filter { $0.accountID == a } }
+        if let o = f.owner { list = list.filter { matchesOwner($0.accountID, o) } }
         if let k = f.merchantKey { list = list.filter { $0.merchantKey == k } }
         if let name = f.merchant { list = list.filter { $0.merchant == name } }
         if let s = f.storyID {

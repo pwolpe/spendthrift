@@ -1115,3 +1115,118 @@ struct BriefNote: View {
         }
     }
 }
+
+/// Subtle badge naming whose account this is ("Joint", "Paul", "Jessica", etc.).
+struct OwnerPill: View {
+    let owner: String
+
+    private var symbol: String {
+        owner.caseInsensitiveCompare("Joint") == .orderedSame ? "person.2.fill" : "person.fill"
+    }
+
+    var body: some View {
+        Label(owner, systemImage: symbol)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Theme.accent.opacity(0.11), in: Capsule())
+    }
+}
+
+/// Clean segmented switcher for filtering a page to Everyone or one exact household owner.
+struct OwnerSwitcher: View {
+    @Binding var selection: String?
+    let owners: [String]
+    var allLabel = "Everyone"
+
+    var body: some View {
+        if !owners.isEmpty {
+            Picker("Owner", selection: $selection) {
+                Text(allLabel).tag(String?.none)
+                ForEach(owners, id: \.self) { Text($0).tag(String?.some($0)) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+        }
+    }
+}
+
+/// One-click menu + custom name popover for assigning or clearing an account's household owner.
+struct OwnerMenuButton: View {
+    private var store: BudgetStore { .shared }
+    let accountID: UUID
+    let current: String?
+    var compact = false
+    @State private var enteringCustom = false
+    @State private var draft = ""
+
+    private var presets: [String] {
+        var list = store.accountOwners
+        if !list.contains(where: { $0.caseInsensitiveCompare("Joint") == .orderedSame }) { list.append("Joint") }
+        return list
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(presets, id: \.self) { name in
+                Button {
+                    store.setAccountOwner(accountID, owner: name)
+                } label: {
+                    if current?.caseInsensitiveCompare(name) == .orderedSame {
+                        Label(name, systemImage: "checkmark")
+                    } else {
+                        Text(name)
+                    }
+                }
+            }
+            Divider()
+            Button("New Name…") {
+                draft = current ?? ""
+                enteringCustom = true
+            }
+            if current != nil {
+                Button("Clear Owner", role: .destructive) { store.setAccountOwner(accountID, owner: nil) }
+            }
+        } label: {
+            if let current {
+                OwnerPill(owner: current)
+            } else {
+                Label(compact ? "Owner" : "Set Owner", systemImage: "person.badge.plus")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Choose whose account this is (e.g. Joint or a person's name)")
+        .popover(isPresented: $enteringCustom, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Whose account is this?").font(.headline)
+                Text("Type a first name (like Jessica or Paul) or Joint.")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextField("Name or Joint", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 220)
+                    .onSubmit(saveCustom)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { enteringCustom = false }.keyboardShortcut(.cancelAction)
+                    Button("Save", action: saveCustom)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func saveCustom() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.setAccountOwner(accountID, owner: trimmed)
+        enteringCustom = false
+    }
+}

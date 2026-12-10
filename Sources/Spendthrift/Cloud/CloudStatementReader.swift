@@ -24,7 +24,8 @@ enum CloudStatementReader {
     - description: the merchant or payee text as printed, on one line, without the date or amount.
     - amount: a positive number.
     - direction: "out" for purchases, fees, withdrawals, checks and payments made from a bank account; "in" for \
-    deposits, refunds, credits, and payments received on a credit card.
+    deposits, refunds, credits, and payments received on a credit card. Horizontal spacing preserves the printed \
+    columns (for example Deposits vs Withdrawals vs Balance): use column alignment when amounts have no minus sign.
     - section: the heading the transaction appears under, if any.
 
     Also list each section total the statement prints (for example "Total Deposits & Credits 1,234.56") as \
@@ -54,15 +55,37 @@ enum CloudStatementReader {
         }
     }
 
+    private static let blockMoneyRE = try! NSRegularExpression(pattern: #"\d+\.\d{2}\b"#)
+    private static let blockDateRE = try! NSRegularExpression(pattern: #"\b(?:\d{1,2}[/-]\d{1,2}|\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2})\b"#, options: .caseInsensitive)
+
+    /// Drops pure legal/disclosure blocks (no money amounts and no dates) so long statements don't blow the chunk budget.
+    static func stripBoilerplate(_ text: String) -> String {
+        let lines = text.components(separatedBy: .newlines)
+        guard lines.count > 80 else { return text }
+        var kept: [String] = []
+        var i = 0
+        while i < lines.count {
+            let end = min(lines.count, i + 30)
+            let block = lines[i..<end].joined(separator: "\n")
+            let ns = NSRange(block.startIndex..., in: block)
+            if blockMoneyRE.firstMatch(in: block, range: ns) != nil || blockDateRE.firstMatch(in: block, range: ns) != nil {
+                kept.append(block)
+            }
+            i = end
+        }
+        return kept.isEmpty ? text : kept.joined(separator: "\n")
+    }
+
     static func read(text: String, closing: Date, job: String = "Reading statements") async -> Reading? {
         // Send it in pieces of a few pages; statements run to tens of pages, much of it legal text.
+        let cleanedText = stripBoilerplate(Redactor.blank(text))
         var chunks: [String] = [], current = ""
-        for line in Redactor.blank(text).components(separatedBy: .newlines) {
+        for line in cleanedText.components(separatedBy: .newlines) {
             if current.count + line.count > 24_000, !current.isEmpty { chunks.append(current); current = "" }
             current += line.prefix(2_000) + "\n"
         }
         if chunks.isEmpty || current.filter(\.isNumber).count >= 4 { chunks.append(current) }
-        guard !chunks.isEmpty, chunks.count <= 12 else { return nil }
+        guard !chunks.isEmpty, chunks.count <= 24 else { return nil }
 
         let period = "Statement closing date: \(DateParsing.iso.string(from: closing)).\n\n"
         struct ChunkPiece: Sendable {

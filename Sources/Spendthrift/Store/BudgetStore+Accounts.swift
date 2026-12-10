@@ -1,8 +1,130 @@
 import SwiftUI
+import PDFKit
 
 /// Accounts and the Downloads folder: what is on file, what is missing, and what is waiting to be added.
 extension BudgetStore {
     // MARK: - Accounts
+
+    func refreshOwnerIndex() {
+        var map: [UUID: String] = [:]
+        for a in library.accounts where a.apart == nil {
+            if let o = a.owner?.trimmingCharacters(in: .whitespacesAndNewlines), !o.isEmpty { map[a.id] = o }
+        }
+        ownerByAccount = map
+    }
+
+    func owner(of accountID: UUID) -> String? { ownerByAccount[accountID] }
+
+    func matchesOwner(_ accountID: UUID, _ owner: String?) -> Bool {
+        guard let owner, !owner.isEmpty else { return true }
+        return ownerByAccount[accountID]?.caseInsensitiveCompare(owner) == .orderedSame
+    }
+
+    /// Distinct household owners set on non-apart accounts, individuals alphabetically then "Joint" last.
+    var accountOwners: [String] {
+        let _ = readsChecked
+        var seen: [String: String] = [:]
+        for a in library.accounts where a.apart == nil {
+            if let raw = a.owner?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let key = raw.lowercased()
+                if seen[key] == nil { seen[key] = raw }
+            }
+        }
+        return seen.values.sorted { a, b in
+            let aj = a.caseInsensitiveCompare("Joint") == .orderedSame
+            let bj = b.caseInsensitiveCompare("Joint") == .orderedSame
+            if aj != bj { return !aj }
+            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }
+    }
+
+    /// Assigns (or clears) whose account this is ("Joint", "Paul", "Jessica", or any name).
+    func setAccountOwner(_ id: UUID, owner raw: String?) {
+        guard let i = library.accounts.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        library.accounts[i].owner = cleaned
+        if cleaned != nil { library.accounts[i].suggestedOwner = nil }
+        refreshOwnerIndex()
+        let active = Set(accountOwners.map { $0.lowercased() })
+        if let o = overviewOwner, !active.contains(o.lowercased()) { overviewOwner = nil }
+        if let o = cardsOwner, !active.contains(o.lowercased()) { cardsOwner = nil }
+        if let o = statementsOwner, !active.contains(o.lowercased()) { statementsOwner = nil }
+        if let o = transactionFilter.owner, !active.contains(o.lowercased()) { transactionFilter.owner = nil }
+        DerivedCache.shared.clear()
+        readsChecked += 1
+        savedOnly()
+    }
+
+    /// Dismisses a locally suggested owner for an account so it isn't offered again.
+    func dismissSuggestedOwner(_ id: UUID) {
+        guard let i = library.accounts.firstIndex(where: { $0.id == id }) else { return }
+        library.accounts[i].suggestedOwner = ""
+        readsChecked += 1
+        savedOnly()
+    }
+
+    /// Pure helper: turns holder names printed on a statement header into a clean first-name or "Joint" suggestion.
+    nonisolated static func inferOwner(from holderNames: [String]) -> String? {
+        let ignore: Set<String> = ["mr", "mrs", "ms", "miss", "dr", "prof", "jr", "sr", "ii", "iii", "iv", "md", "phd", "esq", "trust", "estate", "llc", "inc", "corp"]
+        var firstNames: [String] = []
+        var seen: Set<String> = []
+        for raw in holderNames {
+            // Split joint headers like "PAUL WOLPE & JESSICA WOLPE" or "PAUL AND JESSICA WOLPE"
+            let normalized = raw.replacingOccurrences(of: " AND ", with: " & ", options: .caseInsensitive)
+                .replacingOccurrences(of: " OR ", with: " & ", options: .caseInsensitive)
+            for part in normalized.components(separatedBy: CharacterSet(charactersIn: "&/,")) {
+                let words = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "-" })
+                    .map(String.init)
+                    .filter { $0.count >= 2 && !ignore.contains($0.lowercased()) }
+                guard let first = words.first else { continue }
+                let key = first.lowercased()
+                if seen.insert(key).inserted {
+                    firstNames.append(first.prefix(1).uppercased() + first.dropFirst().lowercased())
+                }
+            }
+        }
+        guard !firstNames.isEmpty else { return nil }
+        if firstNames.count >= 2 { return "Joint" }
+        return firstNames[0]
+    }
+
+    /// Quietly reads page 1 of kept PDF statements (off the main thread, nothing leaves the Mac)
+    /// to suggest whose account each unlabelled account belongs to. Never overwrites a chosen owner.
+    func learnAccountOwners() async {
+        let sources = library.sources ?? []
+        var jobs: [(id: UUID, files: [URL])] = []
+        for account in library.accounts where account.apart == nil && account.owner == nil && account.suggestedOwner == nil {
+            let pdfs = sources.filter { $0.accountID == account.id && $0.isPDF }
+                .sorted { ($0.lastDate ?? "") > ($1.lastDate ?? "") }
+                .prefix(2)
+                .map { paths.statementFile($0) }
+            if !pdfs.isEmpty { jobs.append((account.id, Array(pdfs))) }
+        }
+        guard !jobs.isEmpty else { return }
+        let results: [(id: UUID, suggestion: String)] = await Task.detached(priority: .utility) {
+            jobs.map { job in
+                var holders: [String] = []
+                for url in job.files {
+                    guard let doc = PDFDocument(url: url), !doc.isLocked, let text = doc.page(at: 0)?.string else { continue }
+                    holders.append(contentsOf: Redactor.holderNames(in: text))
+                }
+                return (job.id, Self.inferOwner(from: holders) ?? "")
+            }
+        }.value
+        var updated = false
+        for (id, suggestion) in results {
+            guard let i = library.accounts.firstIndex(where: { $0.id == id }),
+                  library.accounts[i].owner == nil, library.accounts[i].suggestedOwner == nil else { continue }
+            library.accounts[i].suggestedOwner = suggestion
+            updated = true
+        }
+        if updated {
+            readsChecked += 1
+            savedOnly()
+        }
+    }
 
     /// Keeps an account apart from the person's own totals under a name ("Mom"), or brings it back (nil).
     func keepApart(_ id: UUID, as label: String?) {

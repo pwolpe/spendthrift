@@ -103,7 +103,7 @@ struct CashFlowData {
     static let laneOrder = ["Salary & income", "Lived on", "Income taxes", "Back from investments", "Invested"]
     static let laneColors: [Color] = [Category.income.color, Theme.spent, Category.taxes.color, Category.investmentIncome.color, Theme.goldDeep]
 
-    @MainActor init(store: BudgetStore, period: ReportPeriod) {
+    @MainActor init(store: BudgetStore, period: ReportPeriod, owner: String? = nil) {
         let window: ReportPeriod.TTMWindow?
         let inPeriod: (Month) -> Bool
         switch period {
@@ -115,14 +115,14 @@ struct CashFlowData {
             window = w
             inPeriod = { $0 >= w.start && $0 <= w.end }
         }
-        self.init(store: store, period: period, title: period.title, ttmWindow: window, inPeriod: inPeriod)
+        self.init(store: store, period: period, title: period.title, ttmWindow: window, owner: owner, inPeriod: inPeriod)
     }
 
     /// Income, earned pay, and money invested, month by month, by the same definitions as the totals.
-    @MainActor static func run(of months: [Month], in store: BudgetStore) -> [(income: Double, earned: Double, invested: Double)] {
+    @MainActor static func run(of months: [Month], in store: BudgetStore, owner: String? = nil) -> [(income: Double, earned: Double, invested: Double)] {
         var run = Array(repeating: (income: 0.0, earned: 0.0, invested: 0.0), count: months.count)
         for (i, m) in months.enumerated() {
-            for t in store.transactions(inMonth: m) {
+            for t in store.transactions(inMonth: m) where store.matchesOwner(t.accountID, owner) {
                 switch t.lane {
                 case .everyday:
                     if t.isIncome { run[i].income -= t.amount; run[i].earned -= t.amount }
@@ -138,15 +138,15 @@ struct CashFlowData {
 
     /// Rolling 12-month trailing earned pay vs. everyday spending over time (O(N) single pass + O(M) window).
     /// Excludes all investment gains, losses, sales, and payouts.
-    @MainActor static func rollingTTM(in store: BudgetStore, includingCurrentMonth: Bool = false) -> [RollingTTMPoint] {
-        store.cached("rolling-ttm|\(includingCurrentMonth ? 1 : 0)") {
+    @MainActor static func rollingTTM(in store: BudgetStore, includingCurrentMonth: Bool = false, owner: String? = nil) -> [RollingTTMPoint] {
+        store.cached("rolling-ttm|\(includingCurrentMonth ? 1 : 0)|\(owner ?? "-")") {
             guard let first = store.months.first, let latest = store.months.last else { return [] }
             let now = Month(date: .now)
             let end = (!includingCurrentMonth && latest == now && store.months.contains { $0 < now }) ? now.adding(-1) : latest
             guard first <= end else { return [] }
 
             var byMonth: [Month: (pay: Double, spending: Double, taxes: Double)] = [:]
-            for t in store.transactions where t.month <= end {
+            for t in store.transactions where t.month <= end && store.matchesOwner(t.accountID, owner) {
                 var m = byMonth[t.month] ?? (0, 0, 0)
                 switch t.lane {
                 case .everyday:
@@ -184,16 +184,17 @@ struct CashFlowData {
     }
 
     /// The same sums for a single month.
-    @MainActor init(store: BudgetStore, month: Month) {
-        self.init(store: store, period: .year(month.year), title: month.title, ttmWindow: nil, inPeriod: { $0 == month })
+    @MainActor init(store: BudgetStore, month: Month, owner: String? = nil) {
+        self.init(store: store, period: .year(month.year), title: month.title, ttmWindow: nil, owner: owner, inPeriod: { $0 == month })
     }
 
-    @MainActor private init(store: BudgetStore, period: ReportPeriod, title: String, ttmWindow: ReportPeriod.TTMWindow?, inPeriod: (Month) -> Bool) {
+    @MainActor private init(store: BudgetStore, period: ReportPeriod, title: String, ttmWindow: ReportPeriod.TTMWindow?, owner: String?, inPeriod: (Month) -> Bool) {
         self.period = period
         self.title = title
         self.ttmWindow = ttmWindow
         let matchedMonths = store.months.filter(inPeriod)
-        let txns = store.transactions(inMonths: matchedMonths)
+        let rawTxns = store.transactions(inMonths: matchedMonths)
+        let txns = owner == nil ? rawTxns : rawTxns.filter { store.matchesOwner($0.accountID, owner) }
         months = matchedMonths
         let monthSet = Set(months)
         let storyIDs = Set(store.stories.flatMap(\.entryIDs))

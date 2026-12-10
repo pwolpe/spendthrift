@@ -181,6 +181,13 @@ private struct FilterBar: View {
                     ForEach(store.accounts) { Text($0.name).tag(Optional($0.id)) }
                 }
             }
+            if !store.accountOwners.isEmpty {
+                Picker("Owner", selection: $store.transactionFilter.owner) {
+                    Text("Everyone").tag(String?.none)
+                    Divider()
+                    ForEach(store.accountOwners, id: \.self) { Text($0).tag(Optional($0)) }
+                }
+            }
             if let key = store.transactionFilter.merchantKey {
                 chip(store.place(key)?.name ?? "One payee", symbol: "mappin.circle.fill") { store.transactionFilter.merchantKey = nil }
             }
@@ -287,7 +294,9 @@ struct TransactionInspector: View {
                             .frame(maxWidth: .infinity)
                             .help("The line exactly as your statement prints it")
                         VStack(spacing: 6) {
-                            ReceiptLine(value: store.accountLabel(t.accountID), truncation: .middle, help: "Open \(store.accountLabel(t.accountID))",
+                            let acctName = store.accountLabel(t.accountID)
+                            let acctDisplay = store.owner(of: t.accountID).map { "\(acctName) · \($0)" } ?? acctName
+                            ReceiptLine(value: acctDisplay, truncation: .middle, help: "Open \(acctName)",
                                         action: { store.showAccount(t.accountID) }) { Text("Paid with").font(.callout) }
                             ReceiptLine(value: t.isUnknown ? "Not sorted" : t.category.displayName,
                                         help: "Open every charge filed under \(t.isUnknown ? "Not sorted" : t.category.displayName)",

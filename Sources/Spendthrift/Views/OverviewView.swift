@@ -33,16 +33,18 @@ struct OverviewView: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// The stretch on screen, summed: a month, the last 12 months, or a calendar year.
+    /// The stretch on screen, summed: a month, the last 12 months, or a calendar year (optionally for one account owner).
     private var flowData: CashFlowData? {
+        let owner = store.overviewOwner
+        let ownerTag = owner.map { "|owner:\($0)" } ?? ""
         // Kept until the data changes: this page redraws on every hover, and the sums read every transaction.
         if store.overviewShowsYear {
             return currentPeriod.map { period in
                 let ttmFlag = period == .last12 && store.ttmIncludeCurrentMonth ? "|cur" : ""
-                return store.cached("flow|\(period.id)\(ttmFlag)") { CashFlowData(store: store, period: period) }
+                return store.cached("flow|\(period.id)\(ttmFlag)\(ownerTag)") { CashFlowData(store: store, period: period, owner: owner) }
             }
         }
-        return currentMonth.map { month in store.cached("flow|\(month.key)") { CashFlowData(store: store, month: month) } }
+        return currentMonth.map { month in store.cached("flow|\(month.key)\(ownerTag)") { CashFlowData(store: store, month: month, owner: owner) } }
     }
 
     // MARK: The summary: one answer, then a few cards to step into
@@ -55,7 +57,7 @@ struct OverviewView: View {
         if let data = flowData {
             // The judgment that matters most comes first: did living stay within income?
             if !DebugHooks.off("hero") {
-                if store.overviewShowsYear, let period = currentPeriod {
+                if store.overviewShowsYear, let period = currentPeriod, store.overviewOwner == nil {
                     // The verdict, said in the model's words when it has written some (it is asked once the page is up).
                     // Shown at once when nothing has changed since it was last checked; checked properly
                     // (the figures worked out, the sentences compared) only after the page is up.
@@ -82,8 +84,9 @@ struct OverviewView: View {
             let shownMonth = store.overviewShowsYear ? nil : currentMonth
             let payOnly = store.overviewIncomeBasis == .payOnly && (data.income > 0.5 || data.fromInvestments <= 0.5)
             let includeTaxes = store.payOnlyIncludesTaxes
-            let figures = store.cached("figures|\(data.title)|\(data.dateRangeLabel)|\(shownMonth?.key ?? "")|\(payOnly ? 1 : 0)|\(includeTaxes ? 1 : 0)") {
-                Figures(store: store, data: data, month: shownMonth, payOnly: payOnly, includeTaxes: includeTaxes)
+            let owner = store.overviewOwner
+            let figures = store.cached("figures|\(data.title)|\(data.dateRangeLabel)|\(shownMonth?.key ?? "")|\(payOnly ? 1 : 0)|\(includeTaxes ? 1 : 0)|\(owner ?? "-")") {
+                Figures(store: store, data: data, month: shownMonth, payOnly: payOnly, includeTaxes: includeTaxes, owner: owner)
             }
             HStack(alignment: .top, spacing: 16) {
                 SummaryCard(title: "Spending", symbol: "creditcard.fill", color: Theme.spent,
@@ -198,7 +201,7 @@ struct OverviewView: View {
         var incomeNote: String?
         var investingNote: String?
 
-        @MainActor init(store: BudgetStore, data: CashFlowData, month: Month?, payOnly: Bool, includeTaxes: Bool) {
+        @MainActor init(store: BudgetStore, data: CashFlowData, month: Month?, payOnly: Bool, includeTaxes: Bool, owner: String? = nil) {
             // A month sits in the six months that end with it; a year shows its own months.
             let window: [Month]
             if let month {
@@ -208,25 +211,39 @@ struct OverviewView: View {
             } else {
                 window = data.months
             }
-            let run = CashFlowData.run(of: window, in: store)
+            let run = CashFlowData.run(of: window, in: store, owner: owner)
             income = run.map(\.income)
             earned = run.map(\.earned)
             invested = run.map(\.invested)
             labels = window.map { window.count > 6 ? String($0.shortName.prefix(1)) : $0.shortName }
 
             if let month {
-                categories = store.categoryTotals(in: month)
-                let before = month.adding(-1)
-                if store.months.contains(before) {
-                    let diff = store.totalSpent(in: month) - store.totalSpent(in: before)
-                    spendingNote = "\(Money.format(abs(diff), cents: false)) \(diff <= 0 ? "less" : "more") than \(before.name)"
-                    spendingNoteColor = diff <= 0 ? Theme.good : Theme.caution
+                if let owner {
+                    var totals: [Category: Double] = [:]
+                    for t in store.spending(in: month) where store.matchesOwner(t.accountID, owner) { totals[t.category, default: 0] += t.amount }
+                    categories = totals.filter { $0.value > 0.005 }.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
+                    let before = month.adding(-1)
+                    if store.months.contains(before) {
+                        let curSpent = store.spending(in: month).filter { store.matchesOwner($0.accountID, owner) }.reduce(0) { $0 + $1.amount }
+                        let prevSpent = store.spending(in: before).filter { store.matchesOwner($0.accountID, owner) }.reduce(0) { $0 + $1.amount }
+                        let diff = curSpent - prevSpent
+                        spendingNote = "\(Money.format(abs(diff), cents: false)) \(diff <= 0 ? "less" : "more") than \(before.name)"
+                        spendingNoteColor = diff <= 0 ? Theme.good : Theme.caution
+                    }
+                } else {
+                    categories = store.categoryTotals(in: month)
+                    let before = month.adding(-1)
+                    if store.months.contains(before) {
+                        let diff = store.totalSpent(in: month) - store.totalSpent(in: before)
+                        spendingNote = "\(Money.format(abs(diff), cents: false)) \(diff <= 0 ? "less" : "more") than \(before.name)"
+                        spendingNoteColor = diff <= 0 ? Theme.good : Theme.caution
+                    }
                 }
             } else {
                 // Net categories across the entire stretch using the month index (never scanning the full library).
                 var totals: [Category: Double] = [:]
                 for m in window {
-                    for t in store.spending(in: m) { totals[t.category, default: 0] += t.amount }
+                    for t in store.spending(in: m) where store.matchesOwner(t.accountID, owner) { totals[t.category, default: 0] += t.amount }
                 }
                 categories = totals.filter { $0.value > 0.005 }.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
                 if !window.isEmpty {
@@ -345,6 +362,7 @@ struct OverviewView: View {
                 }
             }
         )
+        let owners = store.accountOwners
         return HStack(spacing: 12) {
             Picker("Show", selection: selectedTab) {
                 Text("Month").tag(0)
@@ -355,6 +373,10 @@ struct OverviewView: View {
             .labelsHidden()
             .fixedSize()
             .controlSize(.large)
+            if !owners.isEmpty {
+                OwnerSwitcher(selection: Bindable(store).overviewOwner, owners: owners)
+                    .controlSize(.large)
+            }
             if store.overviewShowsYear, let current = currentPeriod {
                 if case .year(let y) = current, years.count > 1 {
                     StretchStepper(title: String(y),

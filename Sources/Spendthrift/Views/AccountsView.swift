@@ -81,6 +81,24 @@ private struct AccountCard: View {
                     .fixedSize()
                     .help("More for this account").accessibilityLabel("More for \(account.name)")
                 }
+                if account.apart == nil {
+                    HStack(spacing: 8) {
+                        OwnerMenuButton(accountID: account.id, current: account.owner)
+                        if account.owner == nil, let suggestion = account.suggestedOwner, !suggestion.isEmpty {
+                            HStack(spacing: 5) {
+                                Text("\(suggestion)?").font(.caption.weight(.medium))
+                                Button("Yes") { store.setAccountOwner(account.id, owner: suggestion) }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                                Button { store.dismissSuggestedOwner(account.id) } label: { Image(systemName: "xmark").font(.caption2) }
+                                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                                    .help("Dismiss suggestion")
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.05), in: Capsule())
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
                     GridRow {
                         Text("Charges").foregroundStyle(.secondary)

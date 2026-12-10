@@ -20,30 +20,65 @@ enum PDFStatement {
     static let mapping = ColumnMapping(dateColumn: 0, dateFormat: "yyyy-MM-dd", descriptionColumn: 1,
                                        amountColumn: 2, debitColumn: nil, creditColumn: nil, purchasesAreNegative: false)
 
+    /// True when PDFKit extracted garbled/broken-CMap text (replacement chars, Private Use Area glyphs,
+    /// or dense punctuation noise) rather than readable English words.
+    static func pageTextLooksGarbled(_ text: String) -> Bool {
+        let nonSpace = text.unicodeScalars.filter { !$0.properties.isWhitespace }
+        guard nonSpace.count >= 25 else { return false }
+        var suspicious = 0
+        for s in nonSpace {
+            let v = s.value
+            if v == 0xFFFD || (v >= 0xE000 && v <= 0xF8FF) || (v < 0x20) || (v >= 0x7F && v <= 0x9F) {
+                suspicious += 1
+            }
+        }
+        return suspicious * 100 >= nonSpace.count * 12
+    }
+
     static func table(from url: URL, password: String? = nil) async throws -> CSVTable {
         guard let doc = PDFDocument(url: url) else { throw PDFError.unreadable }
         if doc.isLocked, !(password.map { doc.unlock(withPassword: $0) } ?? false) { throw PDFError.locked }
         let pdfPages = (0..<min(doc.pageCount, 200)).compactMap { doc.page(at: $0) }
-        var pages = pdfPages.compactMap(\.string)
-        var text = pages.joined(separator: "\n")
-        // A scan has pictures of pages and no text: read the pictures.
-        let isScan = text.filter(\.isLetter).count < 40 * max(1, min(pdfPages.count, 3))
-        if isScan {
-            pages = pdfPages.prefix(40).map(Scans.text(inPage:))
-            text = pages.joined(separator: "\n")
-            return try await table(fromText: text, pages: pages, positional: nil, url: url)
+        var rawPages: [String] = []
+        var posPages: [String] = []
+        var layoutPages: [String] = []
+        var ocrCount = 0
+        var ocrUsed = 0
+        for page in pdfPages {
+            let raw = page.string ?? ""
+            let letters = raw.filter(\.isLetter).count
+            let garbled = pageTextLooksGarbled(raw)
+            let looksScanned = (letters < 30 || garbled)
+            if looksScanned && ocrCount < 40 {
+                let scanned = Scans.text(inPage: page)
+                ocrCount += 1
+                if scanned.filter(\.isLetter).count > letters || garbled {
+                    rawPages.append(scanned)
+                    posPages.append(scanned)
+                    layoutPages.append(scanned)
+                    ocrUsed += 1
+                    continue
+                }
+            }
+            rawPages.append(raw)
+            posPages.append(positionalText(page))
+            layoutPages.append(layoutText(page))
         }
-        return try await table(fromText: text, pages: pages,
-                               positional: pdfPages.map(positionalText).joined(separator: "\n"), url: url)
+        let text = rawPages.joined(separator: "\n")
+        let allScanned = !pdfPages.isEmpty && ocrUsed == pdfPages.count
+        return try await table(fromText: text, pages: rawPages,
+                               positional: allScanned ? nil : posPages.joined(separator: "\n"),
+                               layout: allScanned ? nil : layoutPages.joined(separator: "\n"),
+                               url: url)
     }
 
     /// A photo or screenshot of a statement.
     static func table(fromImage url: URL) async throws -> CSVTable {
         guard let text = Scans.text(inImageAt: url) else { throw PDFError.unreadable }
-        return try await table(fromText: text, pages: [text], positional: nil, url: url)
+        return try await table(fromText: text, pages: [text], positional: nil, layout: nil, url: url)
     }
 
-    private static func table(fromText text: String, pages: [String], positional positionalText: String?, url: URL) async throws -> CSVTable {
+    private static func table(fromText text: String, pages: [String], positional positionalText: String?, layout layoutText: String? = nil, url: URL) async throws -> CSVTable {
 
         let knownIssuer = detectIssuer(text)
         let last4 = accountDigits(inFileName: url.lastPathComponent) ?? detectLast4(text) ?? StatementReader.cardDigits(in: url)
@@ -82,6 +117,15 @@ enum PDFStatement {
                 best = positional
             }
         }
+        // Checking/savings statements with separate Deposits & Withdrawals columns (all positive numbers,
+        // no separate section headers): use horizontal column positions from `layoutText` when present.
+        if let layoutText, best.matched == 0, !summaryMatches(best.rows, best.removedAdjustments),
+           let columnar = parseColumnarChecking(layoutText, closing: closing), !columnar.rows.isEmpty {
+            let colTies = summaryMatches(columnar.rows, columnar.removedAdjustments)
+            if colTies || columnar.matched > best.matched || (columnar.rows.count >= best.rows.count && columnar.rows.contains { $0.amount < 0 } && !best.rows.contains { $0.amount < 0 }) {
+                best = columnar
+            }
+        }
         var rows = best.rows
         var cloudCheck: StatementCheck?
         if best.matched == 0, best.mismatched.isEmpty, summaryMatches(rows, best.removedAdjustments) { best.matched = 1 }
@@ -93,8 +137,10 @@ enum PDFStatement {
         // opened with). There is nothing to read, and it still proves the month is covered.
         let emptyCheck = rows.isEmpty ? (emptyStatement(text) ?? positionalText.flatMap(emptyStatement)) : nil
         let quiet = emptyCheck != nil
+        // Send column-aligned layout text when available so the cloud reader sees Deposits vs Withdrawals columns.
+        let cloudSource = layoutText ?? positionalText ?? text
         if !selfVerified, !quiet, CloudAI.canReadStatements,
-           let cloud = await CloudStatementReader.read(text: positionalText ?? text, closing: closing) {
+           let cloud = await CloudStatementReader.read(text: cloudSource, closing: closing) {
             let total = { (list: [CanonicalRow]) in (list.reduce(0) { $0 + $1.amount } * 100).rounded() / 100 }
             let agree = cloud.rows.count == rows.count && total(cloud.rows) == total(rows)
             if cloud.verified || agree || summaryMatches(cloud.rows, cloud.removedAdjustments) {
@@ -109,7 +155,7 @@ enum PDFStatement {
             // too: if the two agree line for line, that is as good as a total; if not, say which lines.
             if cloudCheck != .verified, !rows.isEmpty,
                let second = await CloudAI.$modelOverride.withValue(CloudStatementReader.secondReader, operation: {
-                   await CloudStatementReader.read(text: positionalText ?? text, closing: closing, job: "Reading statements: second opinion")
+                   await CloudStatementReader.read(text: cloudSource, closing: closing, job: "Reading statements: second opinion")
                }) {
                 let differ = CloudStatementReader.differences(rows, second.rows)
                 if differ.isEmpty {
@@ -138,8 +184,9 @@ enum PDFStatement {
             : text.range(of: #"(?i)savings account summary|savings summary"#, options: .regularExpression) != nil
             || head.range(of: #"(?i)\bsavings account\b"#, options: .regularExpression) != nil ? "Savings" : nil
         // A bank we've never heard of usually prints its name near the top.
-        let issuer = knownIssuer ?? head.components(separatedBy: .newlines).prefix(8).map { $0.trimmingCharacters(in: .whitespaces) }.first { line in
-            line.count <= 40 && line.range(of: #"(?i)\b(bank|credit union|financial|trust|savings & loan)\b"#, options: .regularExpression) != nil
+        let issuer = knownIssuer ?? head.components(separatedBy: .newlines).prefix(12).map { $0.trimmingCharacters(in: .whitespaces) }.first { line in
+            line.count >= 4 && line.count <= 50
+                && line.range(of: #"(?i)\b(bank|credit union|fcu|financial|trust|savings & loan|federal)\b"#, options: .regularExpression) != nil
                 && line.rangeOfCharacter(from: .decimalDigits) == nil
         }
         let signature = "pdf:\(issuer?.lowercased() ?? "statement"):\(last4 ?? "")"
@@ -232,23 +279,181 @@ enum PDFStatement {
         return false
     }
 
-    /// Rebuilds the visual rows of a page: text fragments at the same height are one row, read left to right.
-    static func positionalText(_ page: PDFPage) -> String {
-        guard let all = page.selection(for: page.bounds(for: .mediaBox)) else { return page.string ?? "" }
-        var fragments: [(y: CGFloat, x: CGFloat, text: String)] = []
+    struct PageFragment {
+        let y: CGFloat
+        let x: CGFloat
+        let maxX: CGFloat
+        let h: CGFloat
+        let text: String
+    }
+
+    /// Detects a genuine 2-column vertical gutter (e.g. left summary sidebar beside right transaction list,
+    /// or 2-column transactions) without splitting normal `Date | Description | Amount` tables.
+    static func splitTwoColumns(_ fragments: [PageFragment], pageWidth: CGFloat) -> (left: [PageFragment], right: [PageFragment])? {
+        guard pageWidth >= 300, fragments.count >= 16 else { return nil }
+        let bins = Int(pageWidth) + 1
+        var covered = [Int](repeating: 0, count: bins)
+        for f in fragments {
+            let lo = max(0, min(bins - 1, Int(f.x.rounded(.down))))
+            let hi = max(lo, min(bins - 1, Int(f.maxX.rounded(.up))))
+            for b in lo...hi { covered[b] += 1 }
+        }
+        let searchLo = Int(pageWidth * 0.34)
+        let searchHi = Int(pageWidth * 0.66)
+        guard searchLo < searchHi else { return nil }
+        // Find widest near-empty band (at most 1 spanning header/footer fragment).
+        var bestStart = -1, bestLen = 0, runStart = -1
+        for x in searchLo...searchHi {
+            if covered[x] <= 1 {
+                if runStart == -1 { runStart = x }
+                let len = x - runStart + 1
+                if len > bestLen { bestLen = len; bestStart = runStart }
+            } else {
+                runStart = -1
+            }
+        }
+        guard bestLen >= 22, bestStart >= 0 else { return nil }
+        let splitX = CGFloat(bestStart) + CGFloat(bestLen) / 2
+        let left = fragments.filter { $0.maxX <= splitX + 4 }
+        let right = fragments.filter { $0.x >= splitX - 4 }
+        // Both sides must look like substantial text columns (not just a right-hand money column).
+        let rightProse = right.filter { $0.text.filter(\.isLetter).count >= 4 && $0.text.contains(" ") }
+        let leftProse = left.filter { $0.text.filter(\.isLetter).count >= 4 }
+        guard leftProse.count >= 6, rightProse.count >= 6 else { return nil }
+        // Keep full-width banner lines with the left (top) pass so headers stay first.
+        let spanning = fragments.filter { $0.x < splitX - 4 && $0.maxX > splitX + 4 }
+        return (spanning + left, right)
+    }
+
+    private static func groupRows(_ fragments: [PageFragment], preserveSpacing: Bool, pageWidth: CGFloat) -> String {
+        guard !fragments.isEmpty else { return "" }
+        let heights = fragments.map(\.h).filter { $0 > 1 && $0 < 40 }.sorted()
+        let medianH = heights.isEmpty ? 9.0 : heights[heights.count / 2]
+        let yTol = max(2.5, min(6.0, medianH * 0.45))
+        let sorted = fragments.sorted { $0.y > $1.y }
+        var rows: [[PageFragment]] = []
+        var lastY = CGFloat.infinity
+        for f in sorted {
+            if abs(f.y - lastY) > yTol { rows.append([]); lastY = f.y }
+            rows[rows.count - 1].append(f)
+        }
+        let charW = max(3.5, pageWidth / 120.0)
+        return rows.map { row -> String in
+            let ordered = row.sorted { $0.x < $1.x }
+            guard preserveSpacing else { return ordered.map(\.text).joined(separator: " ") }
+            var line = ""
+            var cursor = 0
+            for f in ordered {
+                let targetCol = max(cursor == 0 ? 0 : cursor + 1, Int((f.x / charW).rounded()))
+                let pad = min(40, max(cursor == 0 ? 0 : 1, targetCol - cursor))
+                if pad > 0 { line += String(repeating: " ", count: pad); cursor += pad }
+                line += f.text
+                cursor += f.text.count
+            }
+            return line
+        }.joined(separator: "\n")
+    }
+
+    private static func pageFragments(_ page: PDFPage) -> (fragments: [PageFragment], width: CGFloat)? {
+        let box = page.bounds(for: .mediaBox)
+        guard let all = page.selection(for: box) else { return nil }
+        var fragments: [PageFragment] = []
         for line in all.selectionsByLine() {
             let bounds = line.bounds(for: page)
             let text = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { fragments.append((bounds.midY, bounds.minX, text)) }
+            if !text.isEmpty { fragments.append(PageFragment(y: bounds.midY, x: bounds.minX, maxX: bounds.maxX, h: bounds.height, text: text)) }
         }
-        fragments.sort { $0.y > $1.y }
-        var rows: [[(x: CGFloat, text: String)]] = []
-        var lastY = CGFloat.infinity
-        for f in fragments {
-            if abs(f.y - lastY) > 3.5 { rows.append([]); lastY = f.y }
-            rows[rows.count - 1].append((f.x, f.text))
+        return (fragments, box.width)
+    }
+
+    /// Rebuilds the visual rows of a page: text fragments at the same height are one row, read left to right,
+    /// de-interleaving genuine 2-column layouts so unrelated columns don't merge.
+    static func positionalText(_ page: PDFPage) -> String {
+        guard let (fragments, width) = pageFragments(page), !fragments.isEmpty else { return page.string ?? "" }
+        if let cols = splitTwoColumns(fragments, pageWidth: width) {
+            return groupRows(cols.left, preserveSpacing: false, pageWidth: width) + "\n"
+                + groupRows(cols.right, preserveSpacing: false, pageWidth: width)
         }
-        return rows.map { $0.sorted { $0.x < $1.x }.map(\.text).joined(separator: " ") }.joined(separator: "\n")
+        return groupRows(fragments, preserveSpacing: false, pageWidth: width)
+    }
+
+    /// Column-aligned monospace text preserving horizontal gaps so separate Deposits/Withdrawals columns stay distinct.
+    static func layoutText(_ page: PDFPage) -> String {
+        guard let (fragments, width) = pageFragments(page), !fragments.isEmpty else { return page.string ?? "" }
+        if let cols = splitTwoColumns(fragments, pageWidth: width) {
+            return groupRows(cols.left, preserveSpacing: true, pageWidth: width) + "\n"
+                + groupRows(cols.right, preserveSpacing: true, pageWidth: width)
+        }
+        return groupRows(fragments, preserveSpacing: true, pageWidth: width)
+    }
+
+    /// Parses checking/savings tables that put Deposits and Withdrawals in separate horizontal columns
+    /// with all positive amounts and no separate section headers. Uses column character offsets from `layoutText`.
+    static func parseColumnarChecking(_ layoutText: String, closing: Date) -> Parsed? {
+        let lines = layoutText.components(separatedBy: .newlines)
+        // Find a table header line naming both a credit/deposit column and a debit/withdrawal column.
+        let depositWords = ["deposits", "additions", "credits", "deposit", "credit"]
+        let withdrawalWords = ["withdrawals", "subtractions", "debits", "withdrawal", "debit", "checks"]
+        let balanceWords = ["balance", "ending balance", "daily balance"]
+        var depositCol: Int?, withdrawalCol: Int?, balanceCol: Int?
+        var headerIndex: Int?
+        for (idx, raw) in lines.enumerated() {
+            let lower = raw.lowercased()
+            guard lower.contains("date") || lower.contains("description") else { continue }
+            let depPos = depositWords.compactMap { lower.range(of: $0).map { lower.distance(from: lower.startIndex, to: $0.lowerBound) } }.min()
+            let wdPos = withdrawalWords.compactMap { lower.range(of: $0).map { lower.distance(from: lower.startIndex, to: $0.lowerBound) } }.min()
+            guard let dep = depPos, let wd = wdPos, abs(dep - wd) >= 6 else { continue }
+            depositCol = dep
+            withdrawalCol = wd
+            balanceCol = balanceWords.compactMap { lower.range(of: $0).map { lower.distance(from: lower.startIndex, to: $0.lowerBound) } }.first(where: { $0 > max(dep, wd) })
+            headerIndex = idx
+            break
+        }
+        guard let depCol = depositCol, let wdCol = withdrawalCol, let startIdx = headerIndex else { return nil }
+
+        let cal = Calendar.current
+        let closingYear = cal.component(.year, from: closing)
+        let closingMonth = cal.component(.month, from: closing)
+        let tokenRE = try! NSRegularExpression(pattern: #"\S+"#)
+        var out = Parsed()
+
+        for raw in lines[(startIdx + 1)...] {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("total ") || lower.hasPrefix("ending balance") || lower.hasPrefix("beginning balance") { continue }
+            let ns = raw as NSString
+            let matches = tokenRE.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+            var tokens: [(col: Int, text: String)] = matches.map { ($0.range.location, ns.substring(with: $0.range)) }
+            guard tokens.count >= 3 else { continue }
+            let plainTokens = tokens.map(\.text)
+            guard let (date, used) = leadingDate(plainTokens[...], cal: cal, closingYear: closingYear, closingMonth: closingMonth) else { continue }
+            tokens.removeFirst(used)
+            if let (_, used2) = leadingDate(tokens.map(\.text)[...], cal: cal, closingYear: closingYear, closingMonth: closingMonth) {
+                tokens.removeFirst(used2)
+            }
+            // Locate money tokens and classify by closest column center (ignoring Balance column).
+            let moneyTokens = tokens.enumerated().filter {
+                moneyRE.firstMatch(in: $0.element.text, range: NSRange($0.element.text.startIndex..., in: $0.element.text)) != nil
+            }
+            guard !moneyTokens.isEmpty else { continue }
+            var chosenAmount: Double?
+            var descEndIdx = moneyTokens[0].offset
+            for entry in moneyTokens {
+                let col = entry.element.col + entry.element.text.count / 2
+                if let bal = balanceCol, abs(col - bal) < min(abs(col - depCol), abs(col - wdCol)) { continue }
+                guard let val = parseMoney(entry.element.text), val != 0 else { continue }
+                let isDeposit = abs(col - depCol) < abs(col - wdCol)
+                chosenAmount = isDeposit ? -abs(val) : abs(val)
+                descEndIdx = min(descEndIdx, entry.offset)
+                break
+            }
+            guard let amount = chosenAmount else { continue }
+            let description = tokens[..<descEndIdx].map(\.text).joined(separator: " ")
+            guard description.filter(\.isLetter).count >= 3, !isSummaryLine(description), !isProse(description) else { continue }
+            out.rows.append(CanonicalRow(date: DateParsing.iso.string(from: date), description: description, amount: (amount * 100).rounded() / 100))
+        }
+        return out.rows.isEmpty ? nil : out
     }
 
     // MARK: Metadata
@@ -280,9 +485,11 @@ enum PDFStatement {
     private static let detectLast4RE = try! NSRegularExpression(pattern: #"(?:ending in|account ending|acct ending|account number|account #|card number)[^0-9]{0,40}?(?:[x*•\d]{1,}[\s-]){0,3}(\d{4,5})\b"#, options: .caseInsensitive)
     private static let phoneSuffixRE = try! NSRegularExpression(pattern: #"(?:\b1[\s.-])?\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]$"#)
     private static let namedPeriodRE = try! NSRegularExpression(pattern: #"\b([A-Za-z]{3})[a-zA-Z]*\.? (\d{1,2})(?:, (\d{4}))?\s*(?:[–—-]|through|to)?\s*([A-Za-z]{3})[a-zA-Z]*\.? (\d{1,2}), (\d{4})"#, options: .caseInsensitive)
-    private static let slashedPeriodRE = try! NSRegularExpression(pattern: #"(\d{1,2}/\d{1,2}/\d{2,4}) ?(?:[–—-]|through|to) ?(\d{1,2}/\d{1,2}/\d{2,4})"#)
-    private static let numericDateRE = try! NSRegularExpression(pattern: #"\b(\d{1,2}/\d{1,2}/(?:\d{4}|\d{2}))\b"#)
-    private static let namedDateRE = try! NSRegularExpression(pattern: #"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4})\b"#, options: .caseInsensitive)
+    private static let dayFirstPeriodRE = try! NSRegularExpression(pattern: #"\b(\d{1,2}) ([A-Za-z]{3})[a-zA-Z]*\.?(?: (\d{4}))?\s*(?:[–—-]|through|to)\s*(\d{1,2}) ([A-Za-z]{3})[a-zA-Z]*\.? (\d{4})\b"#, options: .caseInsensitive)
+    private static let slashedPeriodRE = try! NSRegularExpression(pattern: #"(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}) ?(?:[–—-]|through|to) ?(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})"#)
+    private static let isoPeriodRE = try! NSRegularExpression(pattern: #"(\d{4}-\d{2}-\d{2})\s*(?:[–—-]|through|to)\s*(\d{4}-\d{2}-\d{2})"#)
+    private static let numericDateRE = try! NSRegularExpression(pattern: #"\b(\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})|\d{4}-\d{2}-\d{2})\b"#)
+    private static let namedDateRE = try! NSRegularExpression(pattern: #"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4}|\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{4})\b"#, options: .caseInsensitive)
     private static let fileFullDateRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)"#)
     private static let fileMonthRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.](0[1-9]|1[0-2])(?!\d)"#)
     private static let fileYearRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})(?!\d)"#)
@@ -298,17 +505,35 @@ enum PDFStatement {
         let domains = [("americanexpress.com", "American Express"), ("chase.com", "Chase"), ("citi.com", "Citi"),
                        ("capitalone.com", "Capital One"), ("bankofamerica.com", "Bank of America"),
                        ("wellsfargo.com", "Wells Fargo"), ("discover.com", "Discover"), ("usbank.com", "U.S. Bank")]
-        var best: (String, String.Index)?
-        for (domain, name) in domains {
-            if let r = head.range(of: domain, options: .caseInsensitive), best == nil || r.lowerBound < best!.1 { best = (name, r.lowerBound) }
+        func matchKnown(in slice: String) -> String? {
+            var best: (String, String.Index)?
+            for (domain, name) in domains {
+                if let r = slice.range(of: domain, options: .caseInsensitive), best == nil || r.lowerBound < best!.1 { best = (name, r.lowerBound) }
+            }
+            let ns = NSRange(slice.startIndex..., in: slice)
+            for (name, re) in issuerRegexes {
+                if let m = re.firstMatch(in: slice, range: ns), let r = Range(m.range, in: slice), best == nil || r.lowerBound < best!.1 {
+                    best = (name, r.lowerBound)
+                }
+            }
+            return best?.0
         }
-        let nsHead = NSRange(head.startIndex..., in: head)
-        for (name, re) in issuerRegexes {
-            if let m = re.firstMatch(in: head, range: nsHead), let r = Range(m.range, in: head), best == nil || r.lowerBound < best!.1 {
-                best = (name, r.lowerBound)
+        // Check header lines in order (stopping before transaction rows) so a regional bank or credit union
+        // masthead at the top of page 1 wins over a big bank mentioned later in a transaction line ("CHASE AUTOPAY").
+        let headerLines = head.components(separatedBy: .newlines).prefix(14)
+        for raw in headerLines {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            // Stop scanning header once we reach dated/amount transaction lines.
+            if line.range(of: #"^(?:\d{1,2}[/-]\d{1,2}|\d{4}-\d{2}-\d{2})\b"#, options: .regularExpression) != nil { break }
+            if let known = matchKnown(in: line) { return known }
+            if line.count >= 4 && line.count <= 50
+                && line.range(of: #"(?i)\b(bank|credit union|fcu|financial|trust|savings & loan|federal)\b"#, options: .regularExpression) != nil
+                && line.rangeOfCharacter(from: .decimalDigits) == nil {
+                return nil
             }
         }
-        return best?.0
+        return matchKnown(in: head)
     }
 
     /// Card statements list purchases that were paid with reward points in their own section
@@ -420,9 +645,25 @@ enum PDFStatement {
             if let start = validDate(year: y1, month: m1 + 1, day: d1),
                let end = validDate(year: y2, month: m2 + 1, day: d2), let period = result(start, end) { return period }
         }
+        for m in dayFirstPeriodRE.matches(in: head, range: nsHead) {
+            func group(_ i: Int) -> String? { Range(m.range(at: i), in: head).map { String(head[$0]) } }
+            guard let d1 = group(1).flatMap(Int.init), let m1 = group(2).flatMap({ monthNames.firstIndex(of: $0.lowercased()) }),
+                  let d2 = group(4).flatMap(Int.init), let m2 = group(5).flatMap({ monthNames.firstIndex(of: $0.lowercased()) }),
+                  let y2 = group(6).flatMap(Int.init) else { continue }
+            let y1 = group(3).flatMap(Int.init) ?? (m1 > m2 ? y2 - 1 : y2)
+            if let start = validDate(year: y1, month: m1 + 1, day: d1),
+               let end = validDate(year: y2, month: m2 + 1, day: d2), let period = result(start, end) { return period }
+        }
+        for m in isoPeriodRE.matches(in: head, range: nsHead) {
+            guard let a = Range(m.range(at: 1), in: head), let b = Range(m.range(at: 2), in: head),
+                  let start = DateParsing.isoDay(String(head[a])), let end = DateParsing.isoDay(String(head[b])),
+                  let period = result(start, end) else { continue }
+            return period
+        }
         for m in slashedPeriodRE.matches(in: head, range: nsHead) {
             guard let a = Range(m.range(at: 1), in: head), let b = Range(m.range(at: 2), in: head),
-                  let start = slashDate(String(head[a])), let end = slashDate(String(head[b])), let period = result(start, end) else { continue }
+                  let start = slashDate(String(head[a]).replacingOccurrences(of: "-", with: "/")),
+                  let end = slashDate(String(head[b]).replacingOccurrences(of: "-", with: "/")), let period = result(start, end) else { continue }
             return period
         }
         return nil
@@ -491,12 +732,12 @@ enum PDFStatement {
         for m in numericDateRE.matches(in: text, range: ns) {
             guard let r = Range(m.range(at: 1), in: text) else { continue }
             let s = String(text[r])
-            if let d = slashDate(s) { dates.append(d) }
+            if let d = DateParsing.isoDay(s) ?? slashDate(s) { dates.append(d) }
         }
         for m in namedDateRE.matches(in: text, range: ns) {
             guard let r = Range(m.range(at: 1), in: text) else { continue }
             let s = String(text[r]).replacingOccurrences(of: ".", with: "")
-            for f in ["MMMM d, yyyy", "MMM d, yyyy"] {
+            for f in ["MMMM d, yyyy", "MMM d, yyyy", "d MMMM yyyy", "d MMM yyyy"] {
                 if let d = DateParsing.parse(s, format: f) { dates.append(d); break }
             }
         }
@@ -693,6 +934,14 @@ enum PDFStatement {
             // Drop markers like Amex's "⧫" (Pay Over Time) so the amount is the last word.
             var tokens = line.split(whereSeparator: \.isWhitespace).map(String.init)
                 .filter { $0.contains(where: { $0.isLetter || $0.isNumber || "$-().,/*&".contains($0) }) }
+            // Normalize spaced "12.34 CR" / "12.34 DR" into "12.34CR" / "12.34DR".
+            if tokens.count >= 2 {
+                let tail = tokens[tokens.count - 1].uppercased()
+                if (tail == "CR" || tail == "DR"), isMoney(tokens[tokens.count - 2]) {
+                    tokens[tokens.count - 2] += tail
+                    tokens.removeLast()
+                }
+            }
             // A ledger's minus can stand apart from the amount: "$12,543.00 -".
             if ledgerStyle, tokens.count >= 2, tokens.last == "-", isMoney(tokens[tokens.count - 2]) { tokens.removeLast() }
             let hasMoney = tokens.contains(where: isMoney)
@@ -801,12 +1050,14 @@ enum PDFStatement {
             if let (_, used2) = leading(tokens[...]) { tokens.removeFirst(used2) }
 
             var trailing: [String] = []
-            while let last = tokens.last, isMoney(last), trailing.count < 2 { trailing.insert(tokens.removeLast(), at: 0) }
+            while let last = tokens.last, isMoney(last), trailing.count < 3 { trailing.insert(tokens.removeLast(), at: 0) }
             // Two amounts at the end are usually "amount, running balance": take the first. But a
             // foreign charge prints the foreign amount and then the dollars ("7,312.50 -$443.99"):
             // when only the second carries a dollar sign, that's the one that was charged.
+            // With three trailing amounts (e.g. Foreign | USD | Balance), pick the USD token if marked, else the first.
             var amountToken = trailing.first
             if trailing.count == 2, trailing[1].contains("$"), !trailing[0].contains("$") { amountToken = trailing[1] }
+            else if trailing.count == 3, trailing[1].contains("$"), !trailing[0].contains("$") { amountToken = trailing[1] }
             guard let amountToken, var amount = parseMoney(amountToken) else { continue }
             // Capital One prints a payment as "AUTOPAY PYMT - $42.45": the minus stands apart from the "$".
             // Only treat a standalone "-" as a sign in credit/headless/signsAsPrinted contexts so a truncated
@@ -861,7 +1112,7 @@ enum PDFStatement {
         return v
     }
 
-    /// Accepts "10/14", "10/14/26", "10/14/2026" or "Oct 14". Returns the date and tokens consumed.
+    /// Accepts "10/14", "10/14/26", "10/14/2026", "10-14", "10-14-2026", "2026-10-14", "Oct 14", "14 Oct", "14-Oct-2026".
     private static func leadingDate(_ tokens: ArraySlice<String>, cal: Calendar, closingYear: Int, closingMonth: Int) -> (Date, Int)? {
         guard var first = tokens.first else { return nil }
         // "11/03/26*" marks a posting date on Amex statements.
@@ -878,23 +1129,39 @@ enum PDFStatement {
             return validDate(year: year, month: month, day: day)
         }
 
-        let parts = first.split(separator: "/")
-        if parts.count >= 2, parts.allSatisfy({ $0.allSatisfy(\.isNumber) }) {
-            if parts.count == 3 {
-                if let d = slashDate(first) { return (d, 1) }
-                return nil
-            }
-            if parts.count == 2, let m = Int(parts[0]), let d = Int(parts[1]), let date = withYear(month: m, day: d) { return (date, 1) }
-            return nil
-        }
-        let i0 = tokens.startIndex
-        let monthToken = first.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         let fullMonths: [String: Int] = [
             "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
             "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8,
             "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11,
             "dec": 12, "december": 12,
         ]
+
+        // ISO YYYY-MM-DD
+        if first.count == 10, let iso = DateParsing.isoDay(first) { return (iso, 1) }
+
+        // Slash or hyphen numeric dates: "10/14", "10/14/26", "10-14", "10-14-2026", or "14-Oct-2026".
+        let sep: Character? = first.contains("/") ? "/" : (first.contains("-") ? "-" : nil)
+        if let sep {
+            let parts = first.split(separator: sep, omittingEmptySubsequences: false)
+            if parts.count >= 2, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+                if parts.count == 3 {
+                    let normalized = parts.joined(separator: "/")
+                    if let d = slashDate(normalized) { return (d, 1) }
+                    return nil
+                }
+                if parts.count == 2, let m = Int(parts[0]), let d = Int(parts[1]), let date = withYear(month: m, day: d) { return (date, 1) }
+                return nil
+            }
+            // "14-Oct-2026" or "14-Oct-26"
+            if parts.count == 3, let day = Int(parts[0]), (1...31).contains(day),
+               let month = fullMonths[String(parts[1]).lowercased()],
+               let rawYear = Int(parts[2]) {
+                let year = parts[2].count == 2 ? 2000 + rawYear : rawYear
+                if (1990...2100).contains(year), let exact = validDate(year: year, month: month, day: day) { return (exact, 1) }
+            }
+        }
+        let i0 = tokens.startIndex
+        let monthToken = first.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         if tokens.count >= 2, let month = fullMonths[monthToken],
            let day = Int(tokens[tokens.index(after: i0)].trimmingCharacters(in: CharacterSet(charactersIn: ","))),
            (1...31).contains(day) {
@@ -907,6 +1174,20 @@ enum PDFStatement {
                 }
             }
             if let date = withYear(month: month, day: day) { return (date, 2) }
+        }
+        // Day-first named dates: "14 Oct", "14 Oct 2026"
+        if tokens.count >= 2, let day = Int(first), (1...31).contains(day) {
+            let second = tokens[tokens.index(after: i0)].lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".,"))
+            if let month = fullMonths[second] {
+                if tokens.count >= 3 {
+                    let third = tokens[tokens.index(i0, offsetBy: 2)].trimmingCharacters(in: CharacterSet(charactersIn: ","))
+                    if third.count == 4, let year = Int(third), (1990...2100).contains(year),
+                       let exact = validDate(year: year, month: month, day: day) {
+                        return (exact, 3)
+                    }
+                }
+                if let date = withYear(month: month, day: day) { return (date, 2) }
+            }
         }
         return nil
     }

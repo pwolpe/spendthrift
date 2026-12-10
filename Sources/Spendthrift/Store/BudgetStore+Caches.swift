@@ -91,7 +91,7 @@ extension TransactionFilter {
     /// A string that is the same for filters that select the same charges.
     var cacheKey: String {
         let ids = ids.map { "\($0.count):\($0.hashValue)" } ?? "-"
-        return [category?.rawValue ?? "-", month?.key ?? "-", accountID?.uuidString ?? "-", merchantKey ?? "-", merchant ?? "-",
+        return [category?.rawValue ?? "-", month?.key ?? "-", accountID?.uuidString ?? "-", owner ?? "-", merchantKey ?? "-", merchant ?? "-",
                 needsCheck ? "1" : "0", storyID?.uuidString ?? "-", ids].joined(separator: "|")
     }
 }
@@ -122,6 +122,7 @@ extension BudgetStore {
             return base.filter { t in
                 if let c = f.category, t.category != c { return false }
                 if let a = f.accountID, t.accountID != a { return false }
+                if let o = f.owner, !matchesOwner(t.accountID, o) { return false }
                 if let k = f.merchantKey, t.merchantKey != k { return false }
                 if let name = f.merchant, t.merchant != name { return false }
                 if let sids = storyIDs, !sids.contains(t.id) { return false }

@@ -320,6 +320,10 @@ struct Account: Codable, Identifiable, Hashable {
     var productLooked: Int?
     /// The bank's page where this account's statements are downloaded, as the person gave it.
     var statementsLink: String?
+    /// Whose account this is inside the household (e.g. "Joint", "Paul", "Jessica"). Nil = unassigned.
+    var owner: String?
+    /// A locally inferred owner from the account's PDF statement headers, awaiting one-click confirmation. "" = dismissed or looked, none found.
+    var suggestedOwner: String?
 
     init(name: String, signature: String) { self.name = name; self.signature = signature }
 
@@ -337,6 +341,8 @@ struct Account: Codable, Identifiable, Hashable {
         productByHand = try? c.decodeIfPresent(Bool.self, forKey: .productByHand)
         productLooked = try? c.decodeIfPresent(Int.self, forKey: .productLooked)
         statementsLink = try? c.decodeIfPresent(String.self, forKey: .statementsLink)
+        owner = try? c.decodeIfPresent(String.self, forKey: .owner)
+        suggestedOwner = try? c.decodeIfPresent(String.self, forKey: .suggestedOwner)
     }
 }
 
@@ -596,6 +602,8 @@ struct TransactionFilter: Equatable {
     var category: Category?
     var month: Month?
     var accountID: UUID?
+    /// Exact household owner filter (e.g. "Joint", "Jessica"). Nil = everyone.
+    var owner: String?
     var merchantKey: String?
     /// A place by its tidy name, however many ways it is spelled on statements.
     var merchant: String?

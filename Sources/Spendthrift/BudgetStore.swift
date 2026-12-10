@@ -27,6 +27,8 @@ final class BudgetStore {
     @ObservationIgnored var transactionsAmountSum: Double = 0
     /// Where each transaction sits in `transactions`, built during `rebuild()`.
     @ObservationIgnored private var indexByID: [UUID: Int] = [:]
+    /// O(1) lookup of an account's household owner (e.g. "Joint", "Paul", "Jessica").
+    @ObservationIgnored var ownerByAccount: [UUID: String] = [:]
     /// Goes up by one every time the library changes and everything derived from it is rebuilt.
     /// Anything worked out from transactions can be kept alongside the revision it was made at.
     @ObservationIgnored private(set) var revision = 0
@@ -70,6 +72,10 @@ final class BudgetStore {
     /// so stepping into a charge or a payee and back returns to the same stretch.
     var overviewMonth: Month?
     var overviewPeriod: ReportPeriod?
+    /// Optional exact household owner filter on the Overview, Cards, and Statements pages (nil = Everyone).
+    var overviewOwner: String?
+    var cardsOwner: String?
+    var statementsOwner: String?
     /// Which of the Overview's cards has been stepped into, if any. Nil is the summary itself.
     var overviewDetail: OverviewDetail?
     enum OverviewDetail: String { case flow, spending, income, investing, recurring, budgets }
@@ -495,6 +501,7 @@ final class BudgetStore {
 
     private func applyDerived(_ d: DerivedLibrary) {
         dateCache = d.dateCache
+        refreshOwnerIndex()
         setApart = d.setApart
         cardCoverage = d.cardCoverage
         domainByName = d.domainByName

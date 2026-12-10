@@ -33,6 +33,7 @@ enum ChatAnalyst {
         var categories: Set<Category> = []
         var place: String?
         var account: String?
+        var owner: String?
         var trip: String?
         var from: Date?
         var to: Date?
@@ -59,7 +60,7 @@ enum ChatAnalyst {
                 guard let s = (f[key] as? String)?.trimmingCharacters(in: .whitespaces), !s.isEmpty, s.lowercased() != "any" else { return nil }
                 return s
             }
-            place = text("place"); account = text("account"); trip = text("trip")
+            place = text("place"); account = text("account"); owner = text("owner"); trip = text("trip")
             source = ((o["source"] as? String) ?? source).lowercased()
             item = text("item"); who = text("who")
             for name in (f["kinds"] as? [String]) ?? [] {
@@ -105,22 +106,28 @@ enum ChatAnalyst {
     private static func planPrompt(store: BudgetStore) -> String {
         let first = store.months.first?.key ?? "", last = store.months.last?.key ?? ""
         let trips = store.stories.prefix(30).map { "\($0.name) (\($0.start) to \($0.end))" }.joined(separator: "; ")
+        let owners = store.accountOwners
+        let accountsList = store.accounts.filter { $0.apart == nil }.map { a in
+            let label = Redactor.accountLabel(a.name)
+            return a.owner.map { "\(label) [owner: \($0)]" } ?? label
+        }.joined(separator: "; ")
+        let ownerHint = owners.isEmpty ? "" : "\n        - owner: filter to one account owner (\(owners.joined(separator: ", "))). Exact match: \"Joint\" is separate from individual owners. Leave empty for everyone."
         return """
         You help someone understand their own spending. You cannot see the transactions; instead you ask the app \
         to compute figures, and it will. Read the question (and the conversation so far, for follow-ups such as \
         "and last year?" or "what about dining?") and reply with the figures you need, as JSON only:
 
         {"queries": [{"name": "a short label", "filters": {"lane": "everyday", "categories": [], "place": "", "account": "", \
-        "trip": "", "from": "YYYY-MM-DD", "to": "YYYY-MM-DD", "min_amount": null, "max_amount": null, "direction": "any"}, \
+        "owner": "", "trip": "", "from": "YYYY-MM-DD", "to": "YYYY-MM-DD", "min_amount": null, "max_amount": null, "direction": "any"}, \
         "group_by": "none", "measure": "total", "top": 10}], "show": "the name of the query to display", "chart": "bar"}
 
         - lane: "everyday" (ordinary spending; the default), "income", "investments", "taxes", "transfers", or "all".
         - categories: any of \(Category.pickable.map(\.rawValue).joined(separator: "; ")). Leave empty for all.
-        - place: part of a merchant's name ("whole foods", "uber"). account: part of an account's name.
+        - place: part of a merchant's name ("whole foods", "uber"). account: part of an account's name.\(ownerHint)
         - trip: the name of one of the trips or events below, to look only at its charges.
         - from / to: dates (YYYY-MM-DD) or months (YYYY-MM). Omit for the whole history.
         - direction: "out", "in", or "any". min_amount / max_amount: per transaction.
-        - group_by: "none", "category", "place", "month", "week", "day_of_week", "account", or "trip".
+        - group_by: "none", "category", "place", "month", "week", "day_of_week", "account", "owner", or "trip".
         - measure: "total", "count", "average" (per month over the range), or "list" (the individual transactions, largest first).
         - top: how many groups or transactions to return (1 to 40).
         - Ask for several queries when the question needs them. For "why was October so high?" ask for October by \
@@ -128,7 +135,7 @@ enum ChatAnalyst {
         - show: the single query whose rows are most useful to look at. chart: "bar", "line" (for months or weeks), or "none".
 
         Today is \(Date.now.formatted(.dateTime.year().month(.wide).day())). The data covers \(first) to \(last). \
-        "This year" is \(Month(date: .now).year). Accounts: \(store.accounts.filter { $0.apart == nil }.map { Redactor.accountLabel($0.name) }.joined(separator: "; ")).
+        "This year" is \(Month(date: .now).year). Accounts: \(accountsList).
         Trips and events on record: \(trips.isEmpty ? "none" : trips).
 
         If the person is not asking anything but telling you to CHANGE how something is filed or named, reply with \
@@ -245,6 +252,7 @@ enum ChatAnalyst {
             if let to = q.to, t.date > to { return false }
             if let p = q.place, !(t.merchant.localizedCaseInsensitiveContains(p) || t.description.localizedCaseInsensitiveContains(p) || (t.note?.localizedCaseInsensitiveContains(p) ?? false)) { return false }
             if let a = q.account, !(t.account.localizedCaseInsensitiveContains(a) || Redactor.accountLabel(t.account).localizedCaseInsensitiveContains(a)) { return false }
+            if let o = q.owner, !store.matchesOwner(t.accountID, o) { return false }
             if let ids = tripIDs, !ids.contains(t.id) { return false }
             if q.trip != nil, tripIDs == nil { return false }
             if q.direction == "out", t.amount <= 0 { return false }
@@ -270,6 +278,9 @@ enum ChatAnalyst {
                 let d = calendar.component(.weekday, from: t.date)
                 return (String(d), weekdays[d - 1])
             case "account": return (t.account, Redactor.accountLabel(t.account))
+            case "owner":
+                let who = store.owner(of: t.accountID) ?? "Unassigned"
+                return (who.lowercased(), who)
             case "trip": return storyOf[t.id].map { ($0, $0) }
             default: return nil
             }

@@ -285,20 +285,35 @@ struct CardsView: View {
     var scrolls = true
 
     var body: some View {
-        let cards = store.cardFacts()
+        let allCards = store.cardFacts()
         let _ = store.readsChecked
+        let cardOwners: [String] = {
+            let active = Set(allCards.compactMap { store.owner(of: $0.id)?.lowercased() })
+            return store.accountOwners.filter { active.contains($0.lowercased()) }
+        }()
+        let cards = allCards.filter { store.matchesOwner($0.id, store.cardsOwner) }
         MaybeScroll(scrolls: scrolls) {
             VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Cards").font(.system(size: 30, weight: .bold, design: .serif))
-                    Text("What each card costs to hold, what it has paid you back, and what it carries. Read from your statements and nothing else.")
-                        .font(.title3).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .bottom, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Cards").font(.system(size: 30, weight: .bold, design: .serif))
+                        Text("What each card costs to hold, what it has paid you back, and what it carries. Read from your statements and nothing else.")
+                            .font(.title3).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if !cardOwners.isEmpty {
+                        OwnerSwitcher(selection: Bindable(store).cardsOwner, owners: cardOwners, allLabel: "All Cards")
+                    }
                 }
-                if cards.isEmpty {
+                if allCards.isEmpty {
                     EmptyState(title: "No cards yet", message: "Add a credit card's statements and it will have a page here.", art: "nothing")
+                } else if cards.isEmpty {
+                    EmptyState(title: "No cards for \(store.cardsOwner ?? "this owner")", message: "Switch back to All Cards to see the rest.", art: "nothing") {
+                        Button("Show All Cards") { store.cardsOwner = nil }
+                    }
                 } else {
                     table(cards)
-                    if cards.count >= 2 { walletBrief(cards) }
+                    if cards.count >= 2, store.cardsOwner == nil { walletBrief(cards) }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 18, alignment: .top)], alignment: .leading, spacing: 18) {
                         ForEach(cards) { card in tile(card) }
                     }
@@ -357,7 +372,10 @@ struct CardsView: View {
                     Spacer(minLength: 8)
                     VerdictStamp(card: card).padding(.top, 6)
                 }
-                Text(store.cardTitle(card.id)).font(.headline).lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(store.cardTitle(card.id)).font(.headline).lineLimit(1)
+                    if let owner = store.owner(of: card.id) { OwnerPill(owner: owner) }
+                }
                 HStack(alignment: .top, spacing: 22) {
                     Figure(title: "Fees", amount: card.feesPaid)
                     Figure(title: "Credits back", amount: card.creditsBack, color: card.creditsBack > 0.5 ? Theme.good : .primary)
@@ -478,6 +496,7 @@ struct CardPage: View {
                     }
                     .menuStyle(.borderlessButton).fixedSize().font(.callout)
                     .help("Choose which card this is; the app will not change it again")
+                    OwnerMenuButton(accountID: card.id, current: store.owner(of: card.id), compact: true)
                 }
                 Text("On file from \(card.first.formatted(.dateTime.month(.wide).year())) to \(card.last.formatted(.dateTime.month(.wide).year()))")
                     .font(.callout).foregroundStyle(.secondary)

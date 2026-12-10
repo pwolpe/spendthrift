@@ -90,17 +90,24 @@ struct StatementsView: View {
             if let id = s.accountID, validAccountIDs.contains(id) { byAccount[id, default: []].append(s) }
             else { loose.append(s) }
         }
-        // Accounts in the order of their newest statement.
-        let accounts = store.accounts.filter { byAccount[$0.id] != nil }
+        // Accounts in the order of their newest statement, optionally filtered by household owner.
+        let accounts = store.accounts.filter { byAccount[$0.id] != nil && store.matchesOwner($0.id, store.statementsOwner) }
             .sorted { (byAccount[$0.id]?.first?.lastDate ?? "") > (byAccount[$1.id]?.first?.lastDate ?? "") }
         let missingByAccount = Dictionary(uniqueKeysWithValues: store.missingStatements.map { ($0.accountID, $0.months) })
         let missing = store.chargesWithoutOriginal
+        let owners = store.accountOwners
         return MaybeScroll(scrolls: scrolls) {
             VStack(alignment: .leading, spacing: 22) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Statements").font(.system(size: 30, weight: .bold, design: .serif))
-                    Text("Every statement exactly as it came from the bank. Choose an account to browse them.")
-                        .font(.title3).foregroundStyle(.secondary)
+                HStack(alignment: .bottom, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Statements").font(.system(size: 30, weight: .bold, design: .serif))
+                        Text("Every statement exactly as it came from the bank. Choose an account to browse them.")
+                            .font(.title3).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if !owners.isEmpty {
+                        OwnerSwitcher(selection: Bindable(store).statementsOwner, owners: owners)
+                    }
                 }
                 StatementsDueCard()
                 if !store.missingStatements.isEmpty {
@@ -123,11 +130,11 @@ struct StatementsView: View {
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16, alignment: .top)], alignment: .leading, spacing: 16) {
                     ForEach(accounts) { a in
-                        AccountTile(name: store.accountLabel(a.id), files: byAccount[a.id] ?? [],
+                        AccountTile(name: store.accountLabel(a.id), owner: a.owner, files: byAccount[a.id] ?? [],
                                     alsoCovered: Set((a.statementMonths ?? []).compactMap { Month(key: $0) }),
                                     missing: missingByAccount[a.id] ?? []) { open(.account(a.id)) }
                     }
-                    if !loose.isEmpty {
+                    if !loose.isEmpty, store.statementsOwner == nil {
                         AccountTile(name: "Other files", files: loose, missing: []) { open(.loose) }
                     }
                 }
@@ -240,6 +247,7 @@ extension SourceFile {
 /// One account on the Statements page: what it is, how much is here, and whether any month is missing.
 private struct AccountTile: View {
     let name: String
+    var owner: String? = nil
     /// Newest first.
     let files: [SourceFile]
     let missing: [Month]
@@ -253,8 +261,9 @@ private struct AccountTile: View {
     private let kinds: String
     @State private var hovering = false
 
-    init(name: String, files: [SourceFile], alsoCovered: Set<Month> = [], missing: [Month], open: @escaping () -> Void) {
+    init(name: String, owner: String? = nil, files: [SourceFile], alsoCovered: Set<Month> = [], missing: [Month], open: @escaping () -> Void) {
         self.name = name
+        self.owner = owner
         self.files = files
         self.missing = missing
         self.open = open
@@ -283,7 +292,10 @@ private struct AccountTile: View {
                         .frame(width: 40, height: 40)
                         .background(Theme.accent, in: .rect(cornerRadius: 11, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(name).font(.system(size: 17, weight: .bold, design: .serif)).lineLimit(1).minimumScaleFactor(0.75)
+                        HStack(spacing: 6) {
+                            Text(name).font(.system(size: 17, weight: .bold, design: .serif)).lineLimit(1).minimumScaleFactor(0.75)
+                            if let owner, !owner.isEmpty { OwnerPill(owner: owner) }
+                        }
                         Text("\(files.count) \(files.count == 1 ? "statement" : "statements") · \(kinds)")
                             .font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     }
