@@ -103,6 +103,24 @@ struct StatementsView: View {
                         .font(.title3).foregroundStyle(.secondary)
                 }
                 StatementsDueCard()
+                if !store.missingStatements.isEmpty {
+                    let gaps = store.missingStatements
+                    let totalGaps = gaps.reduce(0) { $0 + $1.months.count }
+                    Card(padding: 16) {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "calendar.badge.exclamationmark").font(.title3).foregroundStyle(Theme.caution)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(totalGaps == 1 ? "One earlier statement looks missing" : "\(totalGaps) earlier statements look missing")
+                                    .font(.headline)
+                                Text(gaps.prefix(3).map(\.summary).joined(separator: " · ") + (gaps.count > 3 ? " · and \(gaps.count - 3) more" : ""))
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Add Files…") { store.presentOpenPanel() }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16, alignment: .top)], alignment: .leading, spacing: 16) {
                     ForEach(accounts) { a in
                         AccountTile(name: store.accountLabel(a.id), files: byAccount[a.id] ?? [],

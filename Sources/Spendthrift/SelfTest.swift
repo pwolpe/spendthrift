@@ -1761,6 +1761,27 @@ enum SelfTest {
             store.changed()
         }
 
+        // Category change and bulk confirm both support one-click Undo via toast.
+        do {
+            let prevCat = store.transactions(withIDs: [t.id]).first?.category
+            let prevConfirmed = store.library.merchants[t.merchantKey]?.confirmed ?? false
+            store.setCategory(.entertainment, for: [t.id], wholePlace: true)
+            let moved = store.transactions(withIDs: [t.id]).first?.category == .entertainment && store.toast?.offersUndo == true
+            store.performToastUndo()
+            let restored = store.transactions(withIDs: [t.id]).first?.category == prevCat
+            check("category change can be undone via toast", moved && restored)
+
+            store.library.merchants[t.merchantKey]?.confirmed = false
+            store.changed()
+            store.confirm([t.merchantKey], announce: true)
+            let confirmedNow = store.library.merchants[t.merchantKey]?.confirmed == true && store.toast?.offersUndo == true
+            store.performToastUndo()
+            let unconfirmedAgain = store.library.merchants[t.merchantKey]?.confirmed == false
+            store.library.merchants[t.merchantKey]?.confirmed = prevConfirmed
+            store.changed()
+            check("bulk confirm can be undone via toast", confirmedNow && unconfirmedAgain)
+        }
+
         let before = store.transactions.count, accountsBefore = store.accounts.count
         store.importFiles(files)
         try? await Task.sleep(for: .seconds(3))

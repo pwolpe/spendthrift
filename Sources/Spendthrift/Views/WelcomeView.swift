@@ -25,10 +25,11 @@ struct WelcomeView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            KeyEntry()
+            // Let anyone try dropping statements right away (offline CSV/PDF/QFX reading works immediately);
+            // pasting an OpenRouter key turns on the full AI magic.
+            dropZone
 
-            // The app runs on the models, so the key comes first.
-            if CloudStatus.shared.hasKey || ProcessInfo.processInfo.environment["SPENDTHRIFT_NO_CLOUD"] != nil { dropZone }
+            KeyEntry()
 
             DownloadsBanner()
                 .frame(maxWidth: 560)
@@ -72,9 +73,10 @@ struct WelcomeView: View {
                 .symbolEffect(.pulse, isActive: store.isImporting)
             Text(store.isImporting ? "Reading your statement…" : "Drop your statements here")
                 .font(.title2.weight(.semibold))
-            Text("CSV, PDF or Quicken files, from any bank or card")
+            Text("CSV, PDF, Excel, Quicken, or an Amazon order export — from any bank or card")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             Button("Choose Files…") { store.presentOpenPanel() }
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)

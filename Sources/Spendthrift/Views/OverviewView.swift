@@ -97,10 +97,34 @@ struct OverviewView: View {
                             action: { store.stepInto(.income) }) {
                     MiniBars(values: payOnly ? figures.earned : figures.income, labels: figures.labels, lit: figures.lit, color: Category.income.color)
                 }
-                SummaryCard(title: "Investing", symbol: "arrow.up.forward.circle.fill", color: Theme.goldDeep,
-                            figure: Money.format(data.built, cents: false), note: figures.investingNote,
-                            action: { store.stepInto(.investing) }) {
-                    MiniBars(values: figures.invested, labels: figures.labels, lit: figures.lit, color: Theme.goldDeep)
+                let hasInvesting = data.built > 0.5 || data.fromInvestments > 0.5 || data.soldOrRedeemed > 0.5
+                if hasInvesting {
+                    SummaryCard(title: "Investing", symbol: "arrow.up.forward.circle.fill", color: Theme.goldDeep,
+                                figure: Money.format(data.built, cents: false), note: figures.investingNote,
+                                action: { store.stepInto(.investing) }) {
+                        MiniBars(values: figures.invested, labels: figures.labels, lit: figures.lit, color: Theme.goldDeep)
+                    }
+                } else {
+                    let bills = Boot.shared.drawn ? store.recurring(asOf: store.overviewAsOf).filter(\.isActive) : []
+                    let yearly = bills.reduce(0) { $0 + $1.yearly }
+                    SummaryCard(title: "Bills & Subscriptions", symbol: "repeat.circle.fill", color: Category.subscriptions.color,
+                                figure: Money.format(yearly / 12, cents: false),
+                                note: bills.isEmpty ? "Steady bills show up here" : "\(bills.count) repeating · \(Money.format(yearly, cents: false))/yr",
+                                action: { store.stepInto(.recurring) }) {
+                        if bills.isEmpty {
+                            Text("Nothing repeating yet.").font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(bills.prefix(3)) { item in
+                                    HStack(spacing: 6) {
+                                        Text(item.merchant).font(.caption).lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Text(Money.format(item.amount, cents: false)).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if !store.overviewShowsYear, let m = currentMonth {
@@ -347,12 +371,25 @@ struct OverviewView: View {
                         Label("Save as PDF", systemImage: "square.and.arrow.down")
                     }
                     .help("Save the year as a PDF to print or share")
+                } else if Boot.shared.drawn, store.overviewDetail == nil, store.statementsReadyCount > 0 {
+                    Button { store.showsCheckIn = true } label: {
+                        Label("Monthly Check-In", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Walk through the statements ready to download")
                 }
             } else if let m = currentMonth {
                 StretchStepper(title: m.title,
                                older: store.months.last { $0 < m }.map { earlier in { store.overviewMonth = earlier } },
                                newer: store.months.first { $0 > m }.map { later in { store.overviewMonth = later } })
                 Spacer()
+                if store.overviewDetail == nil, store.spending(in: m).count >= 5 {
+                    Button { store.playRecap(of: m) } label: {
+                        Label("Play Recap", systemImage: "play.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Watch the animated recap of \(m.title)")
+                }
             } else {
                 Spacer()
             }

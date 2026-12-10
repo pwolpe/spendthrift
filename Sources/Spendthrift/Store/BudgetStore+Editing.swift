@@ -6,24 +6,51 @@ extension BudgetStore {
 
     /// - wholePlace: true changes every charge from that place, now and in future (the usual case).
     func setCategory(_ category: Category, for ids: Set<UUID>, wholePlace: Bool) {
-        let chosen = transactions.filter { ids.contains($0.id) }
+        let chosen = transactions(withIDs: ids)
         guard !chosen.isEmpty else { return }
         if wholePlace {
             let chosenNames = Set(chosen.map(\.merchant))
             let keys = Set(chosen.map(\.merchantKey)).union(library.merchants.filter { chosenNames.contains($0.value.name) }.keys)
+            let prevMerchants = Dictionary(uniqueKeysWithValues: keys.compactMap { k in library.merchants[k].map { (k, $0) } })
+            var prevOverrides: [(UUID, Category?)] = []
             for key in keys {
                 library.merchants[key]?.category = category
                 library.merchants[key]?.source = .user
                 library.merchants[key]?.confirmed = true
             }
-            for i in library.entries.indices where keys.contains(library.entries[i].merchantKey) { library.entries[i].override = nil }
+            for i in library.entries.indices where keys.contains(library.entries[i].merchantKey) {
+                if library.entries[i].override != nil {
+                    prevOverrides.append((library.entries[i].id, library.entries[i].override))
+                    library.entries[i].override = nil
+                }
+            }
             let name = chosenNames.count == 1 ? chosen[0].merchant : "\(chosenNames.count) payees"
-            showToast("\(name) is now \(category.displayName), every time.", symbol: category.symbol)
+            let overrideMap = Dictionary(uniqueKeysWithValues: prevOverrides)
+            showToast("\(name) is now \(category.displayName), every time.", symbol: category.symbol) { [weak self] in
+                guard let self else { return }
+                for (k, info) in prevMerchants { self.library.merchants[k] = info }
+                if !overrideMap.isEmpty {
+                    for i in self.library.entries.indices where overrideMap[self.library.entries[i].id] != nil {
+                        self.library.entries[i].override = overrideMap[self.library.entries[i].id] ?? nil
+                    }
+                }
+                withAnimation(.snappy) { self.changed() }
+            }
             learnFromCorrection()
         } else {
-            for i in library.entries.indices where ids.contains(library.entries[i].id) { library.entries[i].override = category }
+            var prevOverrides: [UUID: Category?] = [:]
+            for i in library.entries.indices where ids.contains(library.entries[i].id) {
+                prevOverrides[library.entries[i].id] = library.entries[i].override
+                library.entries[i].override = category
+            }
             showToast(ids.count == 1 ? "Just this one is now \(category.displayName)." : "\(ids.count) charges are now \(category.displayName).",
-                      symbol: category.symbol)
+                      symbol: category.symbol) { [weak self] in
+                guard let self else { return }
+                for i in self.library.entries.indices where prevOverrides.keys.contains(self.library.entries[i].id) {
+                    self.library.entries[i].override = prevOverrides[self.library.entries[i].id] ?? nil
+                }
+                withAnimation(.snappy) { self.changed() }
+            }
         }
         withAnimation(.snappy) { changed() }
     }
@@ -55,9 +82,18 @@ extension BudgetStore {
     }
 
     /// "Looks right": keeps the AI's guess and stops asking about it.
-    func confirm(_ keys: [String]) {
-        for key in keys where library.merchants[key]?.category != nil { library.merchants[key]?.confirmed = true }
+    func confirm(_ keys: [String], announce: Bool = false) {
+        let changedKeys = keys.filter { library.merchants[$0]?.category != nil && library.merchants[$0]?.confirmed == false }
+        guard !changedKeys.isEmpty else { return }
+        for key in changedKeys { library.merchants[key]?.confirmed = true }
         withAnimation(.snappy) { changed() }
+        if announce {
+            showToast(changedKeys.count == 1 ? "Confirmed 1 payee." : "Confirmed \(changedKeys.count) payees.", symbol: "checkmark.seal.fill") { [weak self] in
+                guard let self else { return }
+                for key in changedKeys { self.library.merchants[key]?.confirmed = false }
+                withAnimation(.snappy) { self.changed() }
+            }
+        }
     }
 
     /// What the person wrote about a place, if anything.

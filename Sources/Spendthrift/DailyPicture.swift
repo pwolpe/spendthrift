@@ -300,14 +300,84 @@ final class DailyPicture {
     }
 
     /// The real photos, sent along with every drawing so the picture is undeniably the person.
+    /// Any user can supply their own photo (and optionally a friend or partner's) in Settings;
+    /// otherwise Tony & Paul star by default.
+    enum CastSlot { case primary, partner }
+
+    private static let primaryNameKey = "pictureCastPrimaryName"
+    private static let partnerNameKey = "pictureCastPartnerName"
+
+    private static func customPhotoURL(for slot: CastSlot, root: URL = BudgetPaths().root) -> URL {
+        let dir = root.appendingPathComponent("Pictures", isDirectory: true)
+        return dir.appendingPathComponent(slot == .primary ? "cast-primary.jpg" : "cast-partner.jpg")
+    }
+
+    static var hasCustomPrimaryPhoto: Bool {
+        FileManager.default.fileExists(atPath: customPhotoURL(for: .primary).path)
+    }
+    static var hasCustomPartnerPhoto: Bool {
+        FileManager.default.fileExists(atPath: customPhotoURL(for: .partner).path)
+    }
+    static var hasCustomCast: Bool { hasCustomPrimaryPhoto || hasCustomPartnerPhoto }
+
+    static var primaryName: String {
+        let custom = UserDefaults.standard.string(forKey: primaryNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return custom.isEmpty ? "Tony" : custom
+    }
+    static var partnerName: String {
+        let custom = UserDefaults.standard.string(forKey: partnerNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return custom.isEmpty ? "Paul" : custom
+    }
+
+    static func setCastNames(primary: String, partner: String) {
+        let p1 = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p2 = partner.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p1.isEmpty { UserDefaults.standard.removeObject(forKey: primaryNameKey) } else { UserDefaults.standard.set(p1, forKey: primaryNameKey) }
+        if p2.isEmpty { UserDefaults.standard.removeObject(forKey: partnerNameKey) } else { UserDefaults.standard.set(p2, forKey: partnerNameKey) }
+    }
+
+    /// Resizes a chosen photo cleanly (max 1024px) and saves it locally for picture generation.
+    @discardableResult
+    static func saveCustomPhoto(_ image: NSImage, for slot: CastSlot, root: URL = BudgetPaths().root) -> Bool {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let scaled = Decoding.bitmap(cg, maxWidth: 1024) else { return false }
+        let rep = NSBitmapImageRep(cgImage: scaled)
+        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) else { return false }
+        let target = customPhotoURL(for: slot, root: root)
+        try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return (try? jpeg.write(to: target, options: .atomic)) != nil
+    }
+
+    static func clearCustomPhoto(for slot: CastSlot, root: URL = BudgetPaths().root) {
+        try? FileManager.default.removeItem(at: customPhotoURL(for: slot, root: root))
+    }
+
+    static func resetCastToDefault(root: URL = BudgetPaths().root) {
+        clearCustomPhoto(for: .primary, root: root)
+        clearCustomPhoto(for: .partner, root: root)
+        UserDefaults.standard.removeObject(forKey: primaryNameKey)
+        UserDefaults.standard.removeObject(forKey: partnerNameKey)
+    }
+
     private static func bundled(_ name: String) -> Data? {
         if let url = Bundle.main.url(forResource: name, withExtension: "jpg"), let data = try? Data(contentsOf: url) { return data }
         let dev = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Resources/\(name).jpg")
         return try? Data(contentsOf: dev)
     }
-    static let photo: Data? = bundled("tony")
-    static let paulPhoto: Data? = bundled("paul")
+    private static let bundledTony: Data? = bundled("tony")
+    private static let bundledPaul: Data? = bundled("paul")
+
+    static var photo: Data? {
+        if let custom = try? Data(contentsOf: customPhotoURL(for: .primary)), !custom.isEmpty { return custom }
+        return bundledTony
+    }
+    static var paulPhoto: Data? {
+        if let custom = try? Data(contentsOf: customPhotoURL(for: .partner)), !custom.isEmpty { return custom }
+        // If someone uploaded their own photo without a second person, star them solo rather than pairing them with a stranger.
+        if hasCustomPrimaryPhoto { return nil }
+        return bundledPaul
+    }
 
     /// Out of sight, once a day: draw the picture for what was bought on this day in an earlier year
     /// (shown the moment it is ready) and the one for tomorrow, so it is waiting. `memories` are
@@ -366,7 +436,7 @@ final class DailyPicture {
         guard let photo = Self.photo else { return nil }
         // Who stars this time: Tony, Paul, or the two of them, a third of the time each. Whoever has
         // appeared least in the recent pictures goes next, and never the same as last time.
-        var cast: [(name: String, photo: Data)] = [("Tony", photo)]
+        var cast: [(name: String, photo: Data)] = [(Self.primaryName, photo)]
         var who = "tony"
         if let paul = Self.paulPhoto {
             let lately = gallery.suffix(9).compactMap(\.who)
@@ -377,7 +447,7 @@ final class DailyPicture {
             let fewest = options.map(times).min() ?? 0
             let fair: String = options.filter { times($0) == fewest }.randomElement() ?? "tony"
             if let forcedCast { who = forcedCast } else { who = fair }
-            cast = who == "tony" ? [("Tony", photo)] : who == "paul" ? [("Paul", paul)] : [("Tony", photo), ("Paul", paul)]
+            cast = who == "tony" ? [(Self.primaryName, photo)] : who == "paul" ? [(Self.partnerName, paul)] : [(Self.primaryName, photo), (Self.partnerName, paul)]
         }
         async let chosen = CloudImage.bestModel()
         let names = cast.map(\.name)
@@ -718,9 +788,9 @@ final class TripPictures {
         drawing.insert(key)
         defer { drawing.remove(key) }
 
-        var cast: [(name: String, photo: Data)] = [("Tony", tony)]
+        var cast: [(name: String, photo: Data)] = [(DailyPicture.primaryName, tony)]
         if let paul = DailyPicture.paulPhoto {
-            cast = [[("Tony", tony)], [("Paul", paul)], [("Tony", tony), ("Paul", paul)]].randomElement()!
+            cast = [[(DailyPicture.primaryName, tony)], [(DailyPicture.partnerName, paul)], [(DailyPicture.primaryName, tony), (DailyPicture.partnerName, paul)]].randomElement()!
         }
         let castNames = cast.map(\.name)
         async let chosen = CloudImage.bestModel()
@@ -870,8 +940,8 @@ final class MonthPictures {
         let topCat = store.categoryTotals(in: month).first?.category.displayName ?? "Everyday spending"
         let topPlace = store.topMerchants(in: month, limit: 1).first?.name ?? topCat
         let trip = store.stories.first { $0.start <= "\(month.key)-31" && $0.end >= "\(month.key)-01" }?.name
-        var cast: [(name: String, photo: Data)] = [("Tony", tony)]
-        if let paul = DailyPicture.paulPhoto { cast.append(("Paul", paul)) }
+        var cast: [(name: String, photo: Data)] = [(DailyPicture.primaryName, tony)]
+        if let paul = DailyPicture.paulPhoto { cast.append((DailyPicture.partnerName, paul)) }
         let castNames = cast.map(\.name)
         async let chosen = CloudImage.bestModel()
         async let planned = CloudImage.monthPosterScene(month: month.title, totalSpent: total, topCategory: topCat,

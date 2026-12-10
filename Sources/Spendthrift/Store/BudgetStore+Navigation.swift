@@ -247,13 +247,37 @@ extension SidebarItem {
     }
 }
 
+extension BudgetStore {
+    /// What the current sub-page is called, for the breadcrumb beside the Back button.
+    var currentPageTitle: String? {
+        if let top = route.last {
+            switch top {
+            case .place(let name): return name
+            case .charges(let f): return f.title ?? f.merchant ?? f.category?.displayName ?? "Charges"
+            case .card(let id): return cardTitle(id)
+            }
+        }
+        if selection == .overview, let detail = overviewDetail {
+            switch detail {
+            case .flow: return "Money In & Out"
+            case .spending: return "Spending"
+            case .income: return "Income"
+            case .investing: return "Investing"
+            case .recurring: return "Bills & Subscriptions"
+            case .budgets: return "Budget"
+            }
+        }
+        return nil
+    }
+}
+
 /// The one way back: shown above a page whenever a link led to it, named for where it returns.
 struct BackBar: View {
     @Environment(BudgetStore.self) private var store
 
     var body: some View {
         if store.canGoBack {
-            HStack {
+            HStack(spacing: 10) {
                 Button { store.back() } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "chevron.left").font(.callout.weight(.semibold))
@@ -267,6 +291,10 @@ struct BackBar: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut("[", modifiers: .command)
                 .help("Back (⌘[)")
+                if let current = store.currentPageTitle, current != store.backTitle {
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                    Text(current).font(.callout.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                }
                 Spacer()
             }
             .padding(.horizontal, 28)

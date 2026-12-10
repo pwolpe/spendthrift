@@ -252,10 +252,10 @@ struct SidebarView: View {
             // What everything above was worked out from: the place to check something, not to learn something.
             Section("The Record") {
                 SidebarRow(item: .transactions, title: "Transactions", symbol: "list.bullet.rectangle.portrait.fill", current: current)
-                // Statements ready to download ask for attention; otherwise the count is only how many are kept.
+                // Show a badge only when statements are actually ready to download (not total kept file count).
                 let ready = Boot.shared.drawn ? store.statementsReadyCount : 0
                 SidebarRow(item: .statements, title: "Statements", symbol: "doc.text.magnifyingglass", current: current,
-                           count: ready > 0 ? ready : (store.library.sources?.count ?? 0), quiet: ready == 0)
+                           count: ready, quiet: false)
             }
             Section("Fine-Tune") {
                 // Only there when there is something to look at.
@@ -484,7 +484,7 @@ struct ToastView: View {
                 Image(systemName: toast.symbol).foregroundStyle(.tint)
             }
             if toast.offersUndo {
-                Button("Undo") { store.undoLastImport() }
+                Button("Undo") { store.performToastUndo() }
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.capsule)
             }

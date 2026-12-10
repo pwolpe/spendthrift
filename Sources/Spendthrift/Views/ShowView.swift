@@ -470,9 +470,13 @@ struct KeyEntry: View {
                     .font(.headline)
                     .foregroundStyle(Theme.good)
             } else {
-                Label("First, turn on the magic", systemImage: "wand.and.stars").font(.headline)
-                Text("Spendthrift uses a powerful AI model to read any statement, recognize every payee, find your trips and draw the pictures. Paste an OpenRouter key and it does the rest. It costs a few cents per statement.")
+                Label("Turn on the AI magic (optional, 1 minute)", systemImage: "wand.and.stars").font(.headline)
+                Text("An OpenRouter key lets Spendthrift read any statement layout, recognize every payee, find your trips, answer questions and draw daily pictures. It typically costs a few cents a month.")
                     .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("1. Open openrouter.ai/keys and sign in  ·  2. Add $5 credit (set a monthly limit if you like)  ·  3. Click Create Key and paste it below.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
@@ -485,7 +489,7 @@ struct KeyEntry: View {
                 }
                 HStack(spacing: 14) {
                     if let url = URL(string: "https://openrouter.ai/keys") {
-                        Link("Get a key at openrouter.ai (one minute)", destination: url).font(.callout)
+                        Link("Get a key at openrouter.ai", destination: url).font(.callout)
                     }
                     if testing { ProgressView().controlSize(.small) }
                 }

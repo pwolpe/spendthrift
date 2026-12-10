@@ -63,12 +63,12 @@ struct ReviewView: View {
             Spacer()
             if confirmable.count > 1 {
                 Button {
-                    store.confirm(confirmable.map(\.key))
+                    store.confirm(confirmable.map(\.key), announce: true)
                 } label: {
                     Label("All \(confirmable.count) Look Right", systemImage: "checkmark")
                         .padding(.horizontal, 6)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.large)
             }
         }

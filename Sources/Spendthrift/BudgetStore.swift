@@ -164,6 +164,7 @@ final class BudgetStore {
     @ObservationIgnored var saveTask: Task<Void, Never>?
     @ObservationIgnored private var saveFailureShown = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored var toastUndo: (() -> Void)?
     @ObservationIgnored var cloudAttempted: Set<String> = []
     @ObservationIgnored var autoAttempted: Set<URL> = []
     @ObservationIgnored var downloadPreviewing: Set<URL> = []
@@ -538,13 +539,26 @@ final class BudgetStore {
 
     // MARK: - Toasts
 
-    func showToast(_ message: String, symbol: String, offersUndo: Bool = false) {
+    func showToast(_ message: String, symbol: String, offersUndo: Bool = false, undo: (() -> Void)? = nil) {
         toastTask?.cancel()
-        withAnimation(.spring(duration: 0.35)) { toast = Toast(message: message, symbol: symbol, offersUndo: offersUndo) }
+        toastUndo = undo
+        let canUndo = offersUndo || undo != nil
+        withAnimation(.spring(duration: 0.35)) { toast = Toast(message: message, symbol: symbol, offersUndo: canUndo) }
         toastTask = Task {
-            try? await Task.sleep(for: .seconds(offersUndo ? 8 : 4))
+            try? await Task.sleep(for: .seconds(canUndo ? 8 : 4))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.3)) { toast = nil }
+            withAnimation(.easeOut(duration: 0.3)) { toast = nil; toastUndo = nil }
+        }
+    }
+
+    func performToastUndo() {
+        if let action = toastUndo {
+            toastUndo = nil
+            toastTask?.cancel()
+            withAnimation(.easeOut(duration: 0.25)) { toast = nil }
+            action()
+        } else {
+            undoLastImport()
         }
     }
 
