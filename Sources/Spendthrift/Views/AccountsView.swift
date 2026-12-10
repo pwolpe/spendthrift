@@ -63,6 +63,11 @@ private struct AccountCard: View {
                         .help("Click to rename")
                     Menu {
                         Button("Show Charges", systemImage: "list.bullet") { showCharges() }
+                        if account.apart == nil {
+                            Menu("Set Owner", systemImage: "person.fill") {
+                                OwnerMenuButton.menuItems(for: account.id, accountName: account.name, current: account.owner)
+                            }
+                        }
                         if account.apart != nil {
                             Button("Count in My Totals Again", systemImage: "tray.and.arrow.down") { store.keepApart(account.id, as: nil) }
                         } else {

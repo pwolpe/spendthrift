@@ -133,6 +133,13 @@ struct StatementsView: View {
                         AccountTile(name: store.accountLabel(a.id), owner: a.owner, files: byAccount[a.id] ?? [],
                                     alsoCovered: Set((a.statementMonths ?? []).compactMap { Month(key: $0) }),
                                     missing: missingByAccount[a.id] ?? []) { open(.account(a.id)) }
+                            .contextMenu {
+                                if a.apart == nil {
+                                    Menu("Set Owner", systemImage: "person.fill") {
+                                        OwnerMenuButton.menuItems(for: a.id, accountName: store.accountLabel(a.id), current: a.owner)
+                                    }
+                                }
+                            }
                     }
                     if !loose.isEmpty, store.statementsOwner == nil {
                         AccountTile(name: "Other files", files: loose, missing: []) { open(.loose) }
@@ -181,8 +188,14 @@ struct StatementsView: View {
                             .padding(.vertical, 4)
                     }
                     Text(name).font(.system(size: 19, weight: .bold, design: .serif)).lineLimit(2)
-                    Text(mine.count == 1 ? "1 statement" : "\(mine.count) statements")
-                        .font(Theme.mono(10, .semibold)).tracking(1).foregroundStyle(.secondary).textCase(.uppercase)
+                    HStack(spacing: 8) {
+                        Text(mine.count == 1 ? "1 statement" : "\(mine.count) statements")
+                            .font(Theme.mono(10, .semibold)).tracking(1).foregroundStyle(.secondary).textCase(.uppercase)
+                        if case .account(let id) = choice, store.accounts.first(where: { $0.id == id })?.apart == nil {
+                            let _ = store.readsChecked
+                            OwnerMenuButton(accountID: id, current: store.owner(of: id), compact: true)
+                        }
+                    }
                     if mine.count > 12 {
                         SearchField(prompt: "Month, year or file name", text: $search, large: false)
                     }

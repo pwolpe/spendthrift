@@ -1229,4 +1229,52 @@ struct OwnerMenuButton: View {
         store.setAccountOwner(accountID, owner: trimmed)
         enteringCustom = false
     }
+
+    /// Reusable submenu items for assigning an account's owner from any `Menu` or `.contextMenu`.
+    @MainActor @ViewBuilder
+    static func menuItems(for accountID: UUID, accountName: String, current: String?) -> some View {
+        let store = BudgetStore.shared
+        let presets: [String] = {
+            var list = store.accountOwners
+            if !list.contains(where: { $0.caseInsensitiveCompare("Joint") == .orderedSame }) { list.append("Joint") }
+            return list
+        }()
+        ForEach(presets, id: \.self) { name in
+            Button {
+                store.setAccountOwner(accountID, owner: name)
+            } label: {
+                if current?.caseInsensitiveCompare(name) == .orderedSame {
+                    Label(name, systemImage: "checkmark")
+                } else {
+                    Text(name)
+                }
+            }
+        }
+        Divider()
+        Button("New Name…") {
+            if let entered = askOwnerName(for: accountName, current: current) {
+                store.setAccountOwner(accountID, owner: entered)
+            }
+        }
+        if current != nil {
+            Button("Clear Owner", role: .destructive) { store.setAccountOwner(accountID, owner: nil) }
+        }
+    }
+
+    @MainActor
+    static func askOwnerName(for accountName: String, current: String?) -> String? {
+        let alert = NSAlert()
+        alert.messageText = "Whose account is \(accountName)?"
+        alert.informativeText = "Type a first name (like Alex or Sam) or Joint."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "Name or Joint"
+        field.stringValue = current ?? ""
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 }
