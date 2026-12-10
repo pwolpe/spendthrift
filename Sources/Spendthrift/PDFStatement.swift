@@ -208,6 +208,10 @@ enum PDFStatement {
             + amounts("Total new charges in this period")
         var credits = amounts("Payments?,? ?(?:and |& |/ ?)?(?:Other )?Credits") + amounts("Total Payments and Credits") + amounts("Total payments and credits in this period")
         if let payments = amounts("Payments").first { credits.append(payments + (amounts("Credits").first ?? 0)) }
+        // A year-end summary prints "Total Charges" and "Total Credits" under each kind of spending
+        // (Dining, Merchandise, …): together they must come to everything read.
+        let groupCharges = amounts("Total Charges"), groupCredits = amounts("Total Credits")
+        if groupCharges.count >= 2, abs(groupCharges.reduce(0, +) - spent) < 0.005, abs(groupCredits.reduce(0, +) - received) < 0.005 { return true }
         let outMatches = purchases.contains { p in abs(p - spent) < 0.005 || extraOptions.contains { abs(p + $0 - spent) < 0.005 } }
         let inMatches = credits.contains { abs($0 - received) < 0.005 }
         if outMatches && inMatches { return true }
@@ -251,6 +255,7 @@ enum PDFStatement {
               let first = doc.page(at: 0)?.string?.lowercased() else { return false }
         let phrases = ["closing date", "statement period", "new balance", "account ending", "statement closing",
                        "beginning balance", "ending balance", "payment due date", "minimum payment"]
+        if first.contains("year-end summary"), first.contains("prepared for") || first.contains("member since") { return true }
         return phrases.filter(first.contains).count >= 2
     }
 
@@ -345,7 +350,9 @@ enum PDFStatement {
     /// "1234 - Checking - Aug 21, 2026.pdf"), even when an older statement inside still prints a
     /// replaced card's number, or prints its number in a way that can't be read. Trust the file name there.
     static func accountDigits(inFileName name: String) -> String? {
-        (name.range(of: #"statements-\d{4}-"#, options: .regularExpression)
+        // Capital One's year-end summaries: "Smry_2021_1234.pdf".
+        if let r = name.range(of: #"^Smry_\d{4}_\d{4}(?=\.pdf$)"#, options: [.regularExpression, .caseInsensitive]) { return String(name[r].suffix(4)) }
+        return (name.range(of: #"statements-\d{4}-"#, options: .regularExpression)
             ?? name.range(of: #"^\d{4} - (?=[A-Za-z])"#, options: .regularExpression))
             .map { String(name[$0].filter(\.isNumber)) }
     }
@@ -375,7 +382,10 @@ enum PDFStatement {
     /// The billing period a statement prints ("Sep 13 – Oct 12, 2026", "09/26/26 - 10/25/26"), as the
     /// months it touches. A month with a statement but no purchases is covered, not missing.
     static func statementMonths(_ text: String) -> [String] {
-        guard let period = statementPeriod(text) else { return [] }
+        guard let period = statementPeriod(text) else {
+            // A year-end summary covers every month of its year.
+            return yearEndSummaryYear(text).map { year in (1...12).map { String(format: "%04d-%02d", year, $0) } } ?? []
+        }
         var m = Month(date: period.start), end = Month(date: period.end)
         var out: [String] = []
         while m <= end { out.append(m.key); m = m.adding(1) }
@@ -421,8 +431,17 @@ enum PDFStatement {
         return (DateParsing.iso.string(from: period.start), DateParsing.iso.string(from: period.end))
     }
 
+    /// The year a year-end summary covers ("Year-End Summary 2024", Capital One): a whole year of
+    /// charges grouped by kind of spending, dated without a year, with no billing period or balance.
+    static func yearEndSummaryYear(_ text: String) -> Int? {
+        guard let r = text.prefix(3000).range(of: #"(?i)year-end summary\s+(19|20)\d\d\b"#, options: .regularExpression) else { return nil }
+        return Int(text.prefix(3000)[r].suffix(4))
+    }
+
     /// Explicit closing or period-end date printed with a label.
     private static func explicitClosingDate(_ text: String) -> Date? {
+        // A year-end summary closes on the last day of its year.
+        if let year = yearEndSummaryYear(text) { return Calendar.current.date(from: DateComponents(year: year, month: 12, day: 31)) }
         // "Billing Period: 10/08/26-11/06/26" (Citi) or "Opening/Closing Date 10/04/26 - 11/03/26" (Chase): the end date.
         if let r = text.range(of: #"(?i)(billing period|statement period|opening/closing date)[:\s]+\d{1,2}/\d{1,2}/\d{2,4}\s*[-–]\s*(\d{1,2}/\d{1,2}/\d{2,4})"#,
                               options: .regularExpression) {
@@ -498,14 +517,19 @@ enum PDFStatement {
     /// "1,234.56", "$12.00", "(45.00)", "12.00CR", and amounts under a dollar written ".79" or "-.79".
     private static let moneyToken = #"^\(?-?\$?-?(?:[\d,]*\d)?\.\d{2}\)?(?:CR|DR)?-?$"#
     private static let monthNames = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-    private static let skipWords = ["payment due", "credit limit", "available credit", "new balance", "interest charged",
+    private static let skipWords = ["payment due", "credit limit", "available credit", "interest charged",
                                     "annual percentage", "page "]
+    /// "New Balance" is a summary label, and also a shoe shop ("NEW BALANCE NYC", "New Balance Athletics"):
+    /// only the label wording is skipped.
+    private static let newBalanceLabel = try! NSRegularExpression(pattern: #"^new balance(?:$|\s*[:$(\d-]|\s+(?:as|on|of|is|due|total|this|for|summary)\b)"#, options: .caseInsensitive)
     /// "Total", "Balance", "Minimum" and "Previous" begin summary labels ("Total fees charged", "Previous balance") and
     /// also merchants (Total Wine, Balance Bar, Minimum Wage Cafe): only the label wording is skipped.
     private static let summaryLabel = try! NSRegularExpression(pattern: #"^(?:total|balance|minimum|previous)(?:$|\s+(?:(?:new|fees?|interest|purchases?|payments?|credits?|charges?|cash|balance|amount|activity|for|this|the|new|deposits?|withdrawals?|checks?|debits?|additions?|subtractions?|account|days?|rewards?|points|due|forward|summary|last|from|as|owed|ending|beginning|brought|at|on|previous|statement|transfers?|finance|monthly|annual|credit|limit|adjustments?|billing|period|year|ytd|\d|\$)\b))"#, options: .caseInsensitive)
     private static func isSummaryLine(_ description: String) -> Bool {
         let lower = description.lowercased()
         if skipWords.contains(where: lower.hasPrefix) { return true }
+        let whole = NSRange(description.startIndex..., in: description)
+        if newBalanceLabel.firstMatch(in: description, range: whole) != nil { return true }
         return summaryLabel.firstMatch(in: description, range: NSRange(description.startIndex..., in: description)) != nil
     }
 

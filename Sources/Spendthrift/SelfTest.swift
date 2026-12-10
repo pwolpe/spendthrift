@@ -834,6 +834,17 @@ enum SelfTest {
               && PDFStatement.parseLines("10/14 BALANCE BAR COMPANY 12.00\n10/15 MINIMUM WAGE CAFE 9.00\n10/16 PREVIOUS LIFE BOOKS 8.00", closing: closing).rows.count == 3)
         check("pdf: summary lines that begin with those words are still left out",
               PDFStatement.parseLines("10/14 TOTAL FEES CHARGED 0.00\n10/14 PREVIOUS BALANCE 1,200.00\n10/14 MINIMUM PAYMENT DUE 35.00\n10/14 BALANCE FORWARD 90.00", closing: closing).rows.isEmpty)
+        check("pdf: the New Balance shop is a merchant; the New Balance label is not",
+              PDFStatement.parseLines("10/14 NEW BALANCE STORE 12 $64.50\n10/15 New Balance Outlet -$30.00", closing: closing).rows.map(\.amount) == [64.5, -30]
+              && PDFStatement.parseLines("10/14 NEW BALANCE 1,200.00\n10/14 New Balance as of 10/14 1,200.00", closing: closing).rows.isEmpty)
+        // Capital One's year-end summary: charges grouped by kind of spending, dated without a year.
+        let yearEnd = "Year-End Summary 2024\nDining\n01/02 CORNER CAFE $12.00\n12/30 CORNER CAFE -$4.00\nTOTAL CHARGES $12.00\nTOTAL CREDITS -$4.00\n"
+            + "Merchandise\n06/01 HARDWARE STORE $20.00\nTOTAL CHARGES $20.00\nTOTAL CREDITS $0.00"
+        let ye = PDFStatement.parseLines(yearEnd, closing: PDFStatement.closingDate(text: yearEnd, fileName: "renamed.pdf") ?? .now)
+        check("pdf: a year-end summary is dated in its year, covers all of it, and its group totals vouch for it",
+              ye.rows.map(\.date) == ["2024-01-02", "2024-12-30", "2024-06-01"] && PDFStatement.matchesAccountSummary(yearEnd, rows: ye.rows)
+              && !PDFStatement.matchesAccountSummary(yearEnd, rows: Array(ye.rows.dropLast()))
+              && PDFStatement.statementMonths(yearEnd).count == 12 && PDFStatement.statementMonths(yearEnd).first == "2024-01")
         check("pdf: a bare ampersand in a name is kept", PDFStatement.parseLines("10/14 STOP & SHOP 123 41.00", closing: closing).rows.map(\.description) == ["STOP & SHOP 123"])
 
         let d = { (x: Date?) in x.map { DateParsing.iso.string(from: $0) } }
@@ -849,6 +860,7 @@ enum SelfTest {
               && PDFStatement.detectLast4("Card number: 4147 2000 1234 5678") == "5678"
               && PDFStatement.accountDigits(inFileName: "1234 - Checking - Aug 21, 2026.pdf") == "1234"
               && PDFStatement.accountDigits(inFileName: "20260125-statements-1234-.pdf") == "1234"
+              && PDFStatement.accountDigits(inFileName: "Smry_2021_1234.pdf") == "1234"
               && PDFStatement.accountDigits(inFileName: "2026 statement.pdf") == nil)
         // No printed closing date: the period, then the file name, then nothing (and the reading is marked).
         check("pdf: a statement with no closing date is dated from its period or its file name, never from today",
