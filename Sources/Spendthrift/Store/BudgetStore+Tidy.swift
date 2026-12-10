@@ -144,7 +144,7 @@ extension BudgetStore {
         let spellings = TidyEngine.spellings(of: transactions, byHand: byHandNames())
         book.suggestions?.removeAll { $0.pairID == suggestion.pairID }
         if let a = spellings[suggestion.a]?.first, let b = spellings[suggestion.b]?.first,
-           let change = combine(TidyEngine.Pair(kind: .combine, a: a, b: b)) {
+           let change = combine(TidyEngine.Pair(kind: .combine, a: a, b: b), byUser: true) {
             var change = change
             change.pairID = suggestion.pairID
             change.isNew = false
@@ -165,7 +165,7 @@ extension BudgetStore {
 
     /// Two payees that are one business: the smaller takes the larger's name and category.
     /// A name the person gave by hand is the one that is kept.
-    private func combine(_ pair: TidyEngine.Pair) -> TidyChange? {
+    private func combine(_ pair: TidyEngine.Pair, byUser: Bool = false) -> TidyChange? {
         let (keep, fold) = pair.b.byHand && !pair.a.byHand ? (pair.b, pair.a) : (pair.a, pair.b)
         guard keep.payee != fold.payee, let target = bestRecord(named: keep.payee)?.info else { return nil }
         let keys = library.merchants.filter { $0.value.name == fold.payee }.map(\.key)
@@ -177,6 +177,19 @@ extension BudgetStore {
             library.merchants[key]?.name = target.name
             if let category = target.category { library.merchants[key]?.category = category }
             if let domain = target.domain { library.merchants[key]?.domain = domain }
+            if byUser {
+                library.merchants[key]?.source = .user
+                if library.merchants[key]?.category != nil { library.merchants[key]?.confirmed = true }
+            } else if target.confirmed {
+                library.merchants[key]?.source = target.source
+                library.merchants[key]?.confirmed = true
+            }
+        }
+        if byUser {
+            for key in library.merchants.keys where library.merchants[key]?.name == target.name {
+                library.merchants[key]?.source = .user
+                if library.merchants[key]?.category != nil { library.merchants[key]?.confirmed = true }
+            }
         }
         let moved = Set(keys)
         return TidyChange(kind: .combine, day: DateParsing.iso.string(from: .now), from: target.name, other: fold.payee,

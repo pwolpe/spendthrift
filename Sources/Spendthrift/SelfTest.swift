@@ -1,4 +1,5 @@
 import SwiftUI
+import Vision
 
 /// The app checking itself. `scripts/test.sh` runs this against the made-up statements in
 /// `Tests/Fixtures`, and against a copy of a real library when there is one, and fails on any FAIL line.
@@ -233,6 +234,344 @@ enum SelfTest {
         orderChecks()
         pdfStatements()
         storage()
+        regressionRules()
+    }
+
+    /// Regression checks for consumer trust, privacy, parsing, engines, and benchmarks.
+    private static func regressionRules() {
+        // 1. Lossy<T> handles JSON nulls without looping forever.
+        let nullJSON = #"{"accounts":[null],"entries":[null],"stories":[null],"sources":[null]}"#
+        let nullLib = try? JSONDecoder().decode(Library.self, from: Data(nullJSON.utf8))
+        check("lossy: JSON null elements are skipped cleanly without hanging", nullLib != nil && nullLib?.entries.isEmpty == true)
+
+        // 2. Month(key:) rejects invalid months and year ranges.
+        check("month: rejects invalid keys like 2025-2026 and 2025-13",
+              Month(key: "2025-11") == Month(year: 2025, month: 11)
+              && Month(key: "2025-2026") == nil
+              && Month(key: "2025-13") == nil
+              && Month(key: "2025-00") == nil
+              && Month(key: "foo-2025-11") == nil)
+
+        // 3. DateParsing.clean preserves DD MMM YYYY months containing "T" and strips ISO-8601 time suffixes.
+        check("dates: 14 OCT 2026 is not truncated by T; ISO timestamps are",
+              DateParsing.clean("14 OCT 2026") == "14 OCT 2026"
+              && DateParsing.clean("01 SEPT 2026") == "01 SEPT 2026"
+              && DateParsing.clean("2026-10-14T12:00:00Z") == "2026-10-14"
+              && DateParsing.parse("14 OCT 2026", format: "dd MMM yyyy").map { Calendar.current.component(.year, from: $0) } == 2026)
+
+        // 4. Paired Debit Amount / Credit Amount CSV columns keep both sides.
+        let pairedCSV = """
+        Date,Description,Debit Amount,Credit Amount,Balance
+        2026-10-01,COFFEE SHOP,5.50,,1000.00
+        2026-10-02,PAYROLL DEPOSIT,,2500.00,3500.00
+        2026-10-03,GROCERY STORE,42.00,,3458.00
+        """
+        if let table = try? CSVTable(data: Data(pairedCSV.utf8)), let map = ColumnDetector.detect(table) {
+            let parsed = Normalizer.rows(from: table, mapping: map).rows
+            check("csv: Debit Amount + Credit Amount keeps both purchases and credits",
+                  map.amountColumn == nil && map.debitColumn == 2 && map.creditColumn == 3
+                  && parsed.count == 3 && abs(parsed[1].amount + 2500.0) < 0.01)
+        } else {
+            check("csv: Debit Amount + Credit Amount keeps both purchases and credits", false)
+        }
+
+        // 5. European comma-decimal CSVs are detected without English headers.
+        let euroCSV = """
+        Datum;Beschreibung;Betrag
+        01.10.2026;BAECKEREI;-12,50
+        02.10.2026;SUPERMARKT;-45,80
+        03.10.2026;CAFE;-4,20
+        """
+        if let table = try? CSVTable(data: Data(euroCSV.utf8)) {
+            check("csv: European comma-decimal amounts are detected", ColumnDetector.detect(table) != nil)
+        } else {
+            check("csv: European comma-decimal amounts are detected", false)
+        }
+
+        // 6. Card digits in filenames ignore years after words ending in "x" (Amex_2026.csv).
+        check("filenames: Amex_2026.csv does not treat 2026 as card digits",
+              StatementReader.cardDigits(in: URL(fileURLWithPath: "/tmp/Amex_2026.csv")) == nil
+              && StatementReader.cardDigits(in: URL(fileURLWithPath: "/tmp/Amex_x2026.csv")) == "2026"
+              && StatementReader.cardDigits(in: URL(fileURLWithPath: "/tmp/Chase1234_2026.csv")) == "1234")
+
+        // 7. PDF parsing: trailing "-" in Purchases, mixed-sign section totals, ALL-CAPS period, leap day, MARCO 12, counted ledger totals, summary verification.
+        let closing25 = DateParsing.isoDay("2025-03-31")!
+        let dashPurchase = PDFStatement.parseLines("Purchases\n03/14 WOGIES BAR & GRILL - $42.45\n03/15 COFFEE HOUSE $10.00\nTotal Purchases $52.45", closing: closing25)
+        check("pdf: trailing dash in purchase name stays positive and reconciles",
+              dashPurchase.rows.count == 2 && abs(dashPurchase.rows[0].amount - 42.45) < 0.01 && dashPurchase.matched == 1 && dashPurchase.mismatched.isEmpty)
+
+        let mixedSection = PDFStatement.parseLines("Transactions\n03/14 AIRLINE $100.00\n03/15 AIRLINE REFUND -$20.00\nTotal Transactions $80.00", closing: closing25)
+        check("pdf: mixed-sign section reconciles on net sum", mixedSection.rows.count == 2 && mixedSection.mismatched.isEmpty)
+
+        let capsPeriod = PDFStatement.statementPeriod("ACCOUNT SUMMARY\nDEC 01, 2024 - DEC 31, 2024\n")
+        let namedClose = PDFStatement.detectClosingDate("Statement Summary\nClosing Date: March 31, 2024\nPromotional APR expires 05/01/2025")
+        check("pdf: ALL-CAPS billing periods and named closing dates parse",
+              capsPeriod.map { DateParsing.iso.string(from: $0.end) } == "2024-12-31"
+              && namedClose.map { DateParsing.iso.string(from: $0) } == "2024-03-31")
+
+        let leapAndMarco = PDFStatement.parseLines("Purchases\nFeb 29, 2024 LEAP HOTEL $200.00\n03/14 MARCO 12 PIZZA $24.00", closing: closing25)
+        check("pdf: explicit leap-day date parses and MARCO 12 is not stripped as a date",
+              leapAndMarco.rows.count == 2 && leapAndMarco.rows[0].date == "2024-02-29" && leapAndMarco.rows[1].description.contains("MARCO 12"))
+
+        let ledgerText = "Checks Paid\n139 03/11 $16,550.00 141 03/28 $2,750.00\n2 Total Checks Paid $19,300.00-\n"
+        let ledgerParsed = PDFStatement.parseLines(ledgerText, closing: closing25)
+        check("pdf: counted ledger section totals reconcile", ledgerParsed.rows.count == 2 && ledgerParsed.matched == 1 && ledgerParsed.mismatched.isEmpty)
+
+        let partialRows = [CanonicalRow(date: "2026-10-01", description: "STORE", amount: 50)]
+        check("pdf: missed equal charge and refund does not falsely verify without removed adjustments",
+              !PDFStatement.matchesAccountSummary("Purchases $300.00\nPayments and Credits $250.00", rows: partialRows, removedAdjustments: 0)
+              && PDFStatement.matchesAccountSummary("Purchases $300.00\nPayments and Credits $250.00", rows: partialRows, removedAdjustments: 250))
+
+        // 8. StatementSchedule: Year-End Summary does not overwrite printed monthly close or skip next month; estimated month-end does not snap back.
+        let cardID = UUID(), bankID = UUID()
+        let day = { (s: String) in DateParsing.isoDay(s)! }
+        let closings = [
+            StatementSchedule.Closing(accountID: cardID, day: "2025-10-10", printed: true),
+            StatementSchedule.Closing(accountID: cardID, day: "2025-11-10", printed: true),
+            StatementSchedule.Closing(accountID: cardID, day: "2025-12-10", printed: true),
+            StatementSchedule.Closing(accountID: cardID, day: "2025-12-29", printed: false), // Year-End Summary
+            StatementSchedule.Closing(accountID: bankID, day: "2026-05-31", printed: true),
+            StatementSchedule.Closing(accountID: bankID, day: "2026-06-30", printed: true),
+            StatementSchedule.Closing(accountID: bankID, day: "2026-07-10", printed: false), // password PDF / estimated
+        ]
+        let dueCard = StatementSchedule.due(accounts: [(cardID, "CapOne")], closings: closings, inDownloads: [], today: day("2026-01-20"))
+        let dueBank = StatementSchedule.due(accounts: [(bankID, "Bank")], closings: closings, inDownloads: [], today: day("2026-08-15"))
+        check("schedule: year-end summary does not skip January statement; estimated PDF does not re-flag July",
+              dueCard.first?.state == .ready && dueCard.first?.missing.first.map { DateParsing.iso.string(from: $0) } == "2026-01-10"
+              && dueBank.first?.state == .notYet)
+
+        // 9. Redactor: scrub never falls back to raw PII; blank handles joint/comma/short/suffix names, PO Box, Amex 5-digit, and preserves check lines.
+        check("redactor: scrub never leaks pure account numbers, emails, phones, or spaced 16-digit cards",
+              !Redactor.scrub("987654321012").contains("987654321012")
+              && !Redactor.scrub("jane@example.com").contains("jane@example.com")
+              && !Redactor.scrub("212-555-1234").contains("555-1234")
+              && !Redactor.scrub("Card 4111 2222 3333 4444").contains("4111"))
+        let trickyStmt = """
+        JANE SMITH & JOHN DOE
+        123 MAIN ST
+        NEW YORK, NY 10001
+        WOLPE, PAUL
+        P.O. BOX 445
+        JANE LEE
+        45 OAK AVE
+        JOHN MILLER JR
+        78 ELM RD
+        Card ••••12345
+        CHECKS PAID
+        1042 ST JUDE CHILDRENS 500.00
+        109 DR PATEL 250.00
+        """
+        let blanked = Redactor.blank(trickyStmt)
+        check("redactor: blank removes joint/comma/short/suffix names, PO Box, 5-digit Amex, and preserves check lines",
+              !blanked.contains("JOHN DOE") && !blanked.contains("WOLPE") && !blanked.contains("LEE")
+              && !blanked.contains("MILLER") && !blanked.contains("445") && !blanked.contains("12345")
+              && blanked.contains("1042 ST JUDE CHILDRENS 500.00") && blanked.contains("109 DR PATEL 250.00"))
+
+        // 10. CheckReader visual redaction removes address & MICR numbers while keeping payee readable.
+        do {
+            let w = 1000, h = 450
+            let img = NSImage(size: NSSize(width: w, height: h), flipped: false) { _ in
+                NSColor.white.setFill()
+                NSRect(x: 0, y: 0, width: w, height: h).fill()
+                let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 28, weight: .medium), .foregroundColor: NSColor.black]
+                let small: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 22), .foregroundColor: NSColor.black]
+                NSString(string: "JANE DOE").draw(at: NSPoint(x: 40, y: 380), withAttributes: small)
+                NSString(string: "123 MAIN ST").draw(at: NSPoint(x: 40, y: 345), withAttributes: small)
+                NSString(string: "NEW YORK, NY 10001").draw(at: NSPoint(x: 40, y: 310), withAttributes: small)
+                NSString(string: "PAY TO THE ORDER OF: ACME PLUMBING").draw(at: NSPoint(x: 40, y: 200), withAttributes: attrs)
+                NSString(string: "Check # 1042   Amount $450.00").draw(at: NSPoint(x: 40, y: 120), withAttributes: small)
+                NSString(string: "021000021 9876543210 1042").draw(at: NSPoint(x: 40, y: 30), withAttributes: attrs)
+                return true
+            }
+            if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+               let redacted = CheckReader.redact(cg, holderNames: ["JANE DOE"]) {
+                let req = VNRecognizeTextRequest()
+                req.recognitionLevel = .accurate
+                try? VNImageRequestHandler(cgImage: redacted).perform([req])
+                let ocr = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+                check("check reader: visual redaction hides address and MICR routing/account while keeping payee",
+                      ocr.localizedCaseInsensitiveContains("ACME PLUMBING")
+                      && !ocr.contains("9876543210") && !ocr.contains("021000021") && !ocr.localizedCaseInsensitiveContains("123 MAIN"))
+            } else {
+                check("check reader: visual redaction hides address and MICR routing/account while keeping payee", false)
+            }
+        }
+
+        // 11. Anti-hallucination dollarAmounts catches non-USD, sign flips, suffixes, and decimal tails.
+        check("ask: dollarAmounts catches non-USD, sign flips, suffixes, and decimal tails",
+              ChatAnalyst.dollarAmounts(in: "£1,200 and €450.00") == ["£1,200", "€450.00"]
+              && ChatAnalyst.dollarAmounts(in: "-$450.00") == ["-$450.00"]
+              && ChatAnalyst.dollarAmounts(in: "$500k and $500.9") == ["$500k", "$500.9"])
+
+        // 12. CardEngine nets refunds, cancels reversed annual fees, and handles downgrade nextFee.
+        do {
+            let cid = UUID()
+            let mk = { (d: String, amt: Double, desc: String, cat: Category) -> Transaction in
+                let dt = DateParsing.isoDay(d)!
+                return Transaction(id: UUID(), date: dt, month: Month(date: dt), description: desc, amount: amt,
+                                   merchant: desc, merchantKey: desc, category: cat, account: "Card", accountID: cid,
+                                   source: .user, needsCheck: false, isOverride: false)
+            }
+            let lines = [
+                mk("2025-01-15", 695, "ANNUAL MEMBERSHIP FEE", .fees),
+                mk("2026-01-15", 250, "ANNUAL MEMBERSHIP FEE", .fees),
+                mk("2026-01-20", 1000, "AIRLINE", .travel),
+                mk("2026-01-25", -1000, "AIRLINE REFUND", .travel),
+                mk("2026-01-26", 120, "DINER", .dining),
+            ]
+            let built = CardEngine.cards([(cid, "Card")], in: lines, asOf: day("2026-02-01"))
+            let c = built.first
+            check("cards: refunds reduce spent and downgrade sets nextFee to the latest cycle",
+                  c != nil && abs((c?.spent ?? -1) - 120) < 0.01 && abs((c?.nextFee?.amount ?? -1) - 250) < 0.01)
+
+            let revLines = [
+                mk("2026-01-15", 695, "ANNUAL MEMBERSHIP FEE", .fees),
+                mk("2026-01-25", -695, "ANNUAL MEMBERSHIP FEE REVERSAL", .fees),
+                mk("2026-01-26", 50, "CAFE", .dining),
+            ]
+            let revCard = CardEngine.cards([(cid, "Card")], in: revLines, asOf: day("2026-02-01")).first
+            check("cards: reversed annual fee is cancelled from feesPaid and nextFee",
+                  revCard != nil && (revCard?.feesPaid ?? -1) < 0.01 && revCard?.nextFee == nil)
+        }
+
+        // 13. OrderMatcher pins: refunds don't claim items, unpinned doesn't steal pinned, multi-shipment pinned splits cleanly, grocery shipments don't over-claim.
+        do {
+            let items = [
+                OrderItem(orderID: "P1", shop: .store, date: "2026-10-01", shipment: "S1", name: "Item A", cents: 3000, quantity: 1),
+                OrderItem(orderID: "P1", shop: .store, date: "2026-10-02", shipment: "S2", name: "Item B", cents: 5000, quantity: 1),
+                OrderItem(orderID: "G1", shop: .groceries, date: "2026-10-01", shipment: "GS1", name: "Apples", cents: 4500, quantity: 1, listedCents: 4500),
+                OrderItem(orderID: "G1", shop: .groceries, date: "2026-10-02", shipment: "GS2", name: "Steak", cents: 6000, quantity: 1, listedCents: 6000),
+            ]
+            let c1 = OrderMatcher.Charge(id: UUID(), date: "2026-10-01", cents: 3000, shop: .store)
+            let c2 = OrderMatcher.Charge(id: UUID(), date: "2026-10-02", cents: 5000, shop: .store)
+            let refund = OrderMatcher.Charge(id: UUID(), date: "2026-10-03", cents: -3000, shop: .store)
+            let unpinnedStealer = OrderMatcher.Charge(id: UUID(), date: "2026-10-02", cents: 5000, shop: .store)
+            let g1 = OrderMatcher.Charge(id: UUID(), date: "2026-10-01", cents: 4600, shop: .groceries)
+            let g2 = OrderMatcher.Charge(id: UUID(), date: "2026-10-02", cents: 6100, shop: .groceries)
+            let m = OrderMatcher.match([c1, c2, refund, unpinnedStealer, g1, g2], to: items,
+                                       pins: [c1.id.uuidString: "P1", c2.id.uuidString: "P1", refund.id.uuidString: "P1"])
+            check("orders: pinned refunds ignored, pinned shipments split cleanly without stealing, grocery shipments isolated",
+                  m[refund.id.uuidString] == nil && m[c1.id.uuidString]?.items == [0] && m[c2.id.uuidString]?.items == [1]
+                  && m[unpinnedStealer.id.uuidString] == nil && m[g1.id.uuidString]?.items == [2] && m[g2.id.uuidString]?.items == [3])
+        }
+
+        // 14. WebLookup blocks personal transfer keywords; offline Ask handles cross-year and word boundaries.
+        check("web lookup: personal transfer terms are not web-searched",
+              !WebLookup.isSearchable("CASH WITHDRAWAL ATM") && !WebLookup.isSearchable("ACH DEBIT JANE DOE")
+              && !WebLookup.isSearchable("APPLE CASH JANE") && !WebLookup.isSearchable("CK#1042")
+              && !WebLookup.isSearchable("FEDWIRE TRANSFER"))
+        let firstM = Month(year: 2025, month: 1), lastM = Month(year: 2026, month: 6)
+        let crossYear = QueryParser.timeRange("from november 2025 to february 2026", first: firstM, last: lastM)
+        let anotherQ = QueryParser.keywordParse("how much at another restaurant", first: firstM, last: lastM)
+        check("ask: cross-year month ranges and whole-word category matching",
+              crossYear.0 == Month(year: 2025, month: 11) && crossYear.1 == Month(year: 2026, month: 2)
+              && anotherQ.category == .dining)
+
+        // 15. ModelBench disqualifies dead actsAlone models and filters ~latest pointers.
+        let currentNeg = Dictionary(uniqueKeysWithValues: (0..<20).map { ("c\($0)", $0 < 10 ? 1.0 : -2.0) })
+        let dead = ModelBench.compare([:], with: currentNeg, missingScore: -2.0)
+        let now = Date(timeIntervalSince1970: 400 * 86_400)
+        let listedTilde = [
+            ModelBench.Listed(id: "a/model~latest", created: 395 * 86_400, price: 2),
+            ModelBench.Listed(id: "a/model-new", created: 395 * 86_400, price: 2),
+        ]
+        let pickedInf = ModelBench.candidates(for: ModelBench.Listed(id: "x/old", created: 0, price: .infinity), among: listedTilde, makers: ["a"], now: now)
+        check("bench: dead actsAlone model scores worse and ~latest pointers are filtered out",
+              dead.standing == .worse && pickedInf == ["a/model-new"])
+
+        // 16. Grounded number verification checks both dollar amounts and percentages.
+        let sampleFacts = "Spent $1,240 across 12 visits (24% of dining). Credits back: $300."
+        check("ask: numbersAreGrounded verifies both dollar amounts and percentages",
+              ChatAnalyst.numbersAreGrounded("You spent $1,240 (24% of dining) with $300 back.", in: sampleFacts)
+              && !ChatAnalyst.numbersAreGrounded("You spent $1,240 (30% of dining).", in: sampleFacts)
+              && !ChatAnalyst.numbersAreGrounded("You spent $1,250.", in: sampleFacts)
+              && ChatAnalyst.percentages(in: "Up 12.5% and 40%") == ["12.5%", "40%"])
+
+        // 17. CloudImage syncDefaultModel invalidates stale cached model when shipped default upgrades, and style selection respects exclusions.
+        do {
+            let suite = "Spendthrift.SelfTest.CloudImage.\(UUID().uuidString)"
+            if let ud = UserDefaults(suiteName: suite) {
+                ud.set("a/old-image-model", forKey: "cloudImageModel")
+                ud.set("a/old-image-model", forKey: "cloudImageDefaultModel")
+                ud.set(Date.now.timeIntervalSince1970, forKey: "cloudImageModelCheckedAt")
+                CloudImage.syncDefaultModel(in: ud, shipped: "a/new-image-model")
+                let cleared = ud.string(forKey: "cloudImageModel") == nil
+                    && ud.string(forKey: "cloudImageDefaultModel") == "a/new-image-model"
+                    && ud.object(forKey: "cloudImageModelCheckedAt") == nil
+                ud.set("a/custom-override", forKey: "cloudImageModel")
+                CloudImage.syncDefaultModel(in: ud, shipped: "a/new-image-model")
+                let preserved = ud.string(forKey: "cloudImageModel") == "a/custom-override"
+                ud.removePersistentDomain(forName: suite)
+                check("cloud image: upgrading shipped default resets stale cache without clearing same-version picks", cleared && preserved)
+            }
+            let excluded = Set(CloudImage.styles.dropLast().map(\.id))
+            let pickedStyle = CloudImage.style(forTrip: false, excluding: excluded)
+            check("cloud image: style picker avoids recently used styles and includes new styles",
+                  !excluded.contains(pickedStyle.id) && CloudImage.styles.count >= 11)
+        }
+
+        // 18. PlacesView.squeeze ASCII fast path matches Unicode diacritic folding.
+        check("places: squeeze handles ASCII and diacritics cleanly",
+              PlacesView.squeeze("Barry's Bootcamp #12") == "barrysbootcamp12"
+              && PlacesView.squeeze("Café René — NYC") == "caferenenyc")
+
+        // 19. Pure grounded brief engines (PayeeDossier, CardBrief, RecurringBrief) produce grounded fallbacks.
+        do {
+            let cid = UUID()
+            let mk = { (d: String, amt: Double, name: String, cat: Category, desc: String? ) -> Transaction in
+                let dt = DateParsing.isoDay(d)!
+                return Transaction(id: UUID(), date: dt, month: Month(date: dt), description: desc ?? name, amount: amt,
+                                   merchant: name, merchantKey: name, category: cat, account: "Card", accountID: cid,
+                                   source: .user, needsCheck: false, isOverride: false)
+            }
+            let cafeCharges = [
+                mk("2025-10-01", 12, "Corner Cafe", .dining, nil),
+                mk("2025-11-01", 14, "Corner Cafe", .dining, nil),
+                mk("2025-12-01", 16, "Corner Cafe", .dining, nil),
+                mk("2026-01-01", -12, "Corner Cafe", .dining, nil),
+            ]
+            let dossier = PayeeDossier.build(name: "Corner Cafe", charges: cafeCharges, all: cafeCharges,
+                                             trips: [], recurring: nil, paidWith: [("Card", 1.0)],
+                                             topItems: [], note: nil, asOf: day("2026-01-15"))
+            check("briefs: PayeeDossier builds grounded facts and offline fallback",
+                  !dossier.fallback.isEmpty && !dossier.facts.isEmpty
+                  && ChatAnalyst.numbersAreGrounded(dossier.fallback, in: dossier.facts.joined(separator: "\n")))
+
+            let cardLines = [
+                mk("2026-01-10", 550, "Annual Fee", .fees, "ANNUAL MEMBERSHIP FEE"),
+                mk("2026-01-15", -300, "Travel Credit", .travel, "Platinum Travel Credit"),
+                mk("2026-01-20", 400, "Hotel", .travel, "GRAND HOTEL"),
+            ]
+            let cards = CardEngine.cards([(cid, "Card")], in: cardLines, asOf: day("2026-02-01"))
+            if let c = cards.first {
+                let cb = CardBrief.card(c, title: "Platinum ••1234")
+                let wb = CardBrief.wallet(cards, titles: [cid: "Platinum ••1234"])
+                check("briefs: CardBrief card & wallet fallbacks are grounded",
+                      !cb.fallback.isEmpty && !wb.fallback.isEmpty
+                      && ChatAnalyst.numbersAreGrounded(cb.fallback, in: cb.facts.joined(separator: "\n"))
+                      && ChatAnalyst.numbersAreGrounded(wb.fallback, in: wb.facts.joined(separator: "\n")))
+            } else {
+                check("briefs: CardBrief card & wallet fallbacks are grounded", false)
+            }
+
+            let subLines = [
+                mk("2025-09-01", 15, "StreamOne", .subscriptions, nil),
+                mk("2025-10-01", 15, "StreamOne", .subscriptions, nil),
+                mk("2025-11-01", 18, "StreamOne", .subscriptions, nil),
+                mk("2025-12-01", 18, "StreamOne", .subscriptions, nil),
+                mk("2026-01-01", 18, "StreamOne", .subscriptions, nil),
+                mk("2025-10-05", 12, "StreamTwo", .subscriptions, nil),
+                mk("2025-11-05", 12, "StreamTwo", .subscriptions, nil),
+                mk("2025-12-05", 12, "StreamTwo", .subscriptions, nil),
+                mk("2026-01-05", 12, "StreamTwo", .subscriptions, nil),
+            ]
+            let recs = RecurringEngine.find(in: subLines, asOf: day("2026-01-15"))
+            let rb = RecurringBrief.build(active: recs.filter(\.isActive), ended: [], asOfLabel: nil)
+            check("briefs: RecurringBrief detects creep and category clusters with grounded numbers",
+                  !rb.fallback.isEmpty && rb.facts.joined(separator: "\n").contains("Price creep")
+                  && rb.facts.joined(separator: "\n").contains("cluster")
+                  && ChatAnalyst.numbersAreGrounded(rb.fallback, in: rb.facts.joined(separator: "\n")))
+        }
     }
 
     // MARK: Reading what a bank hands over
@@ -441,7 +780,7 @@ enum SelfTest {
     private static func privacy() {
         check("scrub: phones, emails and long ids leave a merchant line", Redactor.scrub("AMZN MKTP US*2K4AB1 800-555-1212") == "AMZN MKTP US*2K4AB1"
               && Redactor.scrub("CHECKCARD 000652456372 JOE'S PIZZA") == "CHECKCARD JOE'S PIZZA" && Redactor.scrub("ZELLE TO jane.doe@example.com") == "ZELLE TO")
-        check("scrub: an SSN leaves, and a line that is all ids survives", Redactor.scrub("SSN 123-45-6789") == "SSN" && Redactor.scrub("0006524563 12") == "0006524563 12")
+        check("scrub: an SSN and long account numbers never leak raw digits", Redactor.scrub("SSN 123-45-6789") == "SSN" && !Redactor.scrub("0006524563 12").contains("0006524563") && Redactor.scrub("0006524563") == "[redacted]")
         check("account names sent to a model have no digits", Redactor.accountLabel("Chase ••4090") == "Chase" && Redactor.accountLabel("Checking 000123456789") == "Checking"
               && Redactor.accountLabel("Amex Gold") == "Amex Gold")
         check("blank: name, address, city line, card and account digits are replaced",
@@ -1189,8 +1528,10 @@ enum SelfTest {
         if let newest = (store.library.sources ?? []).map(\.added).max() {
             check("nothing has arrived since the newest statement", store.arrived(since: newest) == nil)
             if let all = store.arrived(since: .distantPast, until: .distantFuture) {
-                let fromStatements = Set(store.library.entries.filter { $0.sourceID != nil }.map(\.id))
-                check("everything from a statement has arrived since the beginning", Set(all.charges).isSubset(of: fromStatements) && all.statements == (store.library.sources ?? []).count
+                let apartAccounts = Set(store.library.accounts.filter { $0.apart != nil }.map(\.id))
+                let ownSources = (store.library.sources ?? []).filter { s in s.accountID.map { !apartAccounts.contains($0) } ?? true }
+                let fromStatements = Set(store.library.entries.filter { $0.sourceID != nil && !apartAccounts.contains($0.accountID) }.map(\.id))
+                check("everything from a statement has arrived since the beginning", Set(all.charges).isSubset(of: fromStatements) && all.statements == ownSources.count
                       && abs(all.spent - store.transactions(withIDs: all.charges).filter { $0.countsAsSpending && $0.amount > 0 }.reduce(0) { $0 + $1.amount }) < 0.01)
             }
         }
@@ -1380,17 +1721,44 @@ enum SelfTest {
               && store.saveCategory(CustomCategory(name: "Dining", symbol: "tag.fill", color: "red")) == nil)
         if let pets {
             store.setCategory(pets, forPlace: t.merchantKey)
+            store.setBudget(pets, to: 200)
             check("file a place under it", store.transactions.filter { $0.category == pets }.count == samePlace)
             guard var edited = store.customCategories.first(where: { $0.name == "Pets" }) else { return check("the new category is listed", false) }
             let customBefore = Category.custom.count
             edited.name = "Dog"
             store.saveCategory(edited)
-            check("rename keeps its charges", store.transactions.filter { $0.category == Category("Dog") }.count == samePlace && !Category.allCases.contains(pets))
+            check("rename keeps its charges and rekeys its budget override",
+                  store.transactions.filter { $0.category == Category("Dog") }.count == samePlace && !Category.allCases.contains(pets)
+                  && store.library.budgetOverrides?["Pets"] == nil && store.library.budgetOverrides?["Dog"] == 200)
             check("it is offered for sorting", Category.spendingCases.map(\.rawValue).contains("Dog"))
             if let dog = store.customCategories.first(where: { $0.name == "Dog" }) { store.deleteCategory(dog) }
-            check("delete moves charges to Other", store.transactions.filter { $0.merchantKey == t.merchantKey && $0.category == .other }.count == samePlace
-                  && Category.custom.count == customBefore - 1)
+            check("delete moves charges to Other and removes budget override", store.transactions.filter { $0.merchantKey == t.merchantKey && $0.category == .other }.count == samePlace
+                  && Category.custom.count == customBefore - 1 && store.library.budgetOverrides?["Dog"] == nil)
             store.setCategory(.travel, forPlace: t.merchantKey)
+        }
+
+        // Stale storyID filter returns empty (never all transactions), and renamed stories can be dismissed.
+        check("stale storyID filter returns zero transactions",
+              store.transactions(matching: TransactionFilter(storyID: UUID())).isEmpty
+              && store.filteredTransactions(TransactionFilter(storyID: UUID()), search: "").isEmpty)
+        do {
+            let synth = Story(kind: .trip, name: "Synthetic Weekend", place: "Boston", start: "2026-09-01", end: "2026-09-04", summary: "Test", entryIDs: [t.id])
+            let prevStories = store.library.stories, prevNames = store.library.storyNames, prevDismissed = store.library.dismissedStories
+            store.library.stories = (prevStories ?? []) + [synth]
+            store.changed()
+            if let found = store.stories.first(where: { $0.name == "Synthetic Weekend" }) {
+                store.renameStory(found, to: "Boston Work Trip")
+                if let renamed = store.stories.first(where: { $0.name == "Boston Work Trip" }) {
+                    store.dismissStory(renamed)
+                    check("renamed trip can be dismissed and stays dismissed", !store.stories.contains { $0.name == "Boston Work Trip" || $0.name == "Synthetic Weekend" })
+                } else {
+                    check("renamed trip can be dismissed and stays dismissed", false)
+                }
+            } else {
+                check("renamed trip can be dismissed and stays dismissed", false)
+            }
+            store.library.stories = prevStories; store.library.storyNames = prevNames; store.library.dismissedStories = prevDismissed
+            store.changed()
         }
 
         let before = store.transactions.count, accountsBefore = store.accounts.count

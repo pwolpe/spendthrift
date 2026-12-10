@@ -3,16 +3,22 @@ import AppKit
 
 /// Business logos, fetched once from the business's own website icon and kept on disk.
 /// A list of real logos reads at a glance in a way that colored category squares don't.
-@MainActor @Observable
+@MainActor
 final class LogoStore {
     static let shared = LogoStore()
 
-    private(set) var images: [String: NSImage] = [:]
-    @ObservationIgnored private var requested: Set<String> = []
-    @ObservationIgnored private var waiting: [String] = []
-    @ObservationIgnored private var running = 0
-    @ObservationIgnored private let online = ProcessInfo.processInfo.environment["SPENDTHRIFT_NO_CLOUD"] == nil
-    @ObservationIgnored private let folder: URL = {
+    /// One observable cell per domain so one arriving logo only redraws the rows showing that logo.
+    @MainActor @Observable
+    final class Slot {
+        var image: NSImage?
+    }
+
+    private var slots: [String: Slot] = [:]
+    private var requested: Set<String> = []
+    private var waiting: [String] = []
+    private var running = 0
+    private let online = ProcessInfo.processInfo.environment["SPENDTHRIFT_NO_CLOUD"] == nil
+    private let folder: URL = {
         let dir = BudgetPaths().root.appendingPathComponent("Logos", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -24,10 +30,18 @@ final class LogoStore {
         case failed
     }
 
+    private func slot(for domain: String) -> Slot {
+        if let existing = slots[domain] { return existing }
+        let created = Slot()
+        slots[domain] = created
+        return created
+    }
+
     /// The logo if it's already here; otherwise nil now, and it appears when it arrives.
     func logo(for rawDomain: String) -> NSImage? {
         guard let domain = LogoFinder.clean(rawDomain) else { return nil }
-        if let image = images[domain] { return image }
+        let cell = slot(for: domain)
+        if let image = cell.image { return image }
         guard !requested.contains(domain) else { return nil }
         requested.insert(domain)
         let file = folder.appendingPathComponent(domain + ".png")
@@ -35,7 +49,7 @@ final class LogoStore {
         let allowNetwork = online
         Task.detached(priority: .utility) {
             if let image = NSImage(contentsOf: file) {
-                await MainActor.run { self.images[domain] = image }
+                await MainActor.run { cell.image = image }
                 return
             }
             // Looked before and found nothing: don't ask again for a month.
@@ -55,13 +69,14 @@ final class LogoStore {
             running += 1
             let file = folder.appendingPathComponent(domain + ".png")
             let miss = folder.appendingPathComponent(domain + ".none")
+            let cell = slot(for: domain)
             Task {
                 let result = await Self.fetch(domain)
                 running -= 1
                 switch result {
                 case .found(let data):
                     if let image = NSImage(data: data) {
-                        images[domain] = image
+                        cell.image = image
                         Task.detached(priority: .utility) { try? data.write(to: file, options: .atomic) }
                     }
                 case .missing:
@@ -98,10 +113,9 @@ struct MerchantIcon: View {
     let name: String
     let category: Category
     var size: CGFloat = 32
-    @State private var logos = LogoStore.shared
 
     var body: some View {
-        if let domain = store.domain(forPlace: name), let logo = logos.logo(for: domain) {
+        if let domain = store.domain(forPlace: name), let logo = LogoStore.shared.logo(for: domain) {
             Image(nsImage: logo)
                 .resizable()
                 .interpolation(.high)

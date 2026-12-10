@@ -106,28 +106,36 @@ struct Library: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        func decodeLossyArray<T: Decodable>(_ key: CodingKeys) -> [T]? {
+            if let fast = try? c.decodeIfPresent([T].self, forKey: key) { return fast }
+            return (try? c.decodeIfPresent(Lossy<T>.self, forKey: key))?.values
+        }
+        func decodeLossyDict<T: Decodable>(_ key: CodingKeys) -> [String: T]? {
+            if let fast = try? c.decodeIfPresent([String: T].self, forKey: key) { return fast }
+            return (try? c.decodeIfPresent(LossyDictionary<T>.self, forKey: key))?.values
+        }
         version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 1
-        accounts = (try? c.decodeIfPresent(Lossy<Account>.self, forKey: .accounts))?.values ?? []
-        entries = (try? c.decodeIfPresent(Lossy<LedgerEntry>.self, forKey: .entries))?.values ?? []
-        merchants = (try? c.decodeIfPresent(LossyDictionary<MerchantInfo>.self, forKey: .merchants))?.values ?? [:]
+        accounts = decodeLossyArray(.accounts) ?? []
+        entries = decodeLossyArray(.entries) ?? []
+        merchants = decodeLossyDict(.merchants) ?? [:]
         importedHashes = (try? c.decodeIfPresent(Set<String>.self, forKey: .importedHashes)) ?? []
         dismissedDownloads = (try? c.decodeIfPresent(Set<String>.self, forKey: .dismissedDownloads)) ?? []
         dismissedInsights = (try? c.decodeIfPresent(Set<String>.self, forKey: .dismissedInsights)) ?? []
-        customCategories = (try? c.decodeIfPresent(Lossy<CustomCategory>.self, forKey: .customCategories))?.values
+        customCategories = decodeLossyArray(.customCategories)
         spellings = try? c.decodeIfPresent([String: String].self, forKey: .spellings)
         tidy = try? c.decodeIfPresent(TidyBook.self, forKey: .tidy)
         reads = try? c.decodeIfPresent([String: String].self, forKey: .reads)
         readTimes = try? c.decodeIfPresent([String: Date].self, forKey: .readTimes)
-        stories = (try? c.decodeIfPresent(Lossy<Story>.self, forKey: .stories))?.values
+        stories = decodeLossyArray(.stories)
         storiesBasis = try? c.decodeIfPresent(String.self, forKey: .storiesBasis)
         storyYears = try? c.decodeIfPresent([String: String].self, forKey: .storyYears)
         dismissedStories = try? c.decodeIfPresent(Set<String>.self, forKey: .dismissedStories)
         storyChoices = try? c.decodeIfPresent([String: String].self, forKey: .storyChoices)
         storyNames = try? c.decodeIfPresent([StoryName].self, forKey: .storyNames)
-        discoveries = (try? c.decodeIfPresent(Lossy<Discovery>.self, forKey: .discoveries))?.values
+        discoveries = decodeLossyArray(.discoveries)
         discoveriesBasis = try? c.decodeIfPresent(String.self, forKey: .discoveriesBasis)
         dismissedDiscoveries = try? c.decodeIfPresent(Set<String>.self, forKey: .dismissedDiscoveries)
-        sources = (try? c.decodeIfPresent(Lossy<SourceFile>.self, forKey: .sources))?.values
+        sources = decodeLossyArray(.sources)
         discoveriesByYear = try? c.decodeIfPresent([String: YearFindings].self, forKey: .discoveriesByYear)
         adopted = try? c.decodeIfPresent(Set<String>.self, forKey: .adopted)
         budgetOverrides = try? c.decodeIfPresent([String: Double].self, forKey: .budgetOverrides)
@@ -143,9 +151,12 @@ struct Library: Codable {
                 ?? Account(name: Library.recoveredName, signature: Library.recoveredSignature)
             if !accounts.contains(where: { $0.id == recovered.id }) { accounts.append(recovered) }
             for i in orphans { entries[i].accountID = recovered.id }
-            Library.recoveredOnLoad += orphans.count
+            if let box = decoder.userInfo[Library.recoveredKey] as? RecoveredBox { box.count += orphans.count }
         }
     }
+
+    private static let recoveredKey = CodingUserInfoKey(rawValue: "Spendthrift.recoveredCount")!
+    private final class RecoveredBox: @unchecked Sendable { var count = 0 }
 
     static let recoveredName = "Recovered"
     static let recoveredSignature = "recovered"
@@ -164,14 +175,20 @@ struct Library: Codable {
     /// Reading the saved file is the longest single step of starting up, and needs nothing from the
     /// rest of the app: `preload` starts it on another thread the moment the process begins, so it
     /// runs while the Mac is setting the app up, and `load` picks up the result.
-    nonisolated(unsafe) private static var early: (file: URL, library: Library?)?
+    nonisolated(unsafe) private static var early: (file: URL, result: (library: Library, recovered: Int)?, derived: BudgetStore.DerivedLibrary?)?
     private static let earlyDone = DispatchGroup()
 
     static func preload(paths: BudgetPaths = BudgetPaths()) {
         let file = paths.libraryFile
         earlyDone.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            early = (file, read(file))
+            let loaded = read(file)
+            var derived: BudgetStore.DerivedLibrary?
+            if let lib = loaded?.library {
+                CustomCategories.set(lib.customCategories ?? [])
+                derived = BudgetStore.derive(from: lib)
+            }
+            early = (file, loaded, derived)
             earlyDone.leave()
         }
     }
@@ -181,31 +198,42 @@ struct Library: Codable {
         earlyDone.notify(queue: .main) { MainActor.assumeIsolated(then) }
     }
 
-    static func load(paths: BudgetPaths) -> (Library, LoadResult) {
+    static func load(paths: BudgetPaths) -> (Library, LoadResult, BudgetStore.DerivedLibrary?) {
         earlyDone.wait()
-        if let ready = early, ready.file == paths.libraryFile, let library = ready.library {
+        if let ready = early, ready.file == paths.libraryFile, let res = ready.result {
+            let prederived = ready.derived
             early = nil
-            return (library, .loaded)
+            recoveredOnLoad = res.recovered
+            return (res.library, .loaded, prederived)
         }
         early = nil
+        recoveredOnLoad = 0
         let fm = FileManager.default
-        guard fm.fileExists(atPath: paths.libraryFile.path) else { return (Library(), .fresh) }
-        if let library = read(paths.libraryFile) { return (library, .loaded) }
+        guard fm.fileExists(atPath: paths.libraryFile.path) else { return (Library(), .fresh, nil) }
+        if let res = read(paths.libraryFile) {
+            recoveredOnLoad = res.recovered
+            return (res.library, .loaded, nil)
+        }
         // Never overwrite a file we couldn't read: set it aside first.
         let stamp = DateParsing.formatter("yyyy-MM-dd-HHmmss").string(from: .now)
         try? fm.moveItem(at: paths.libraryFile, to: paths.root.appendingPathComponent("library-damaged-\(stamp).json"))
         for backup in paths.backups() {
-            if let library = read(backup) {
+            if let res = read(backup) {
                 let date = (try? backup.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                return (library, .restoredFromBackup(date))
+                recoveredOnLoad = res.recovered
+                return (res.library, .restoredFromBackup(date), nil)
             }
         }
-        return (Library(), .unreadable)
+        return (Library(), .unreadable, nil)
     }
 
-    private static func read(_ url: URL) -> Library? {
+    private static func read(_ url: URL) -> (library: Library, recovered: Int)? {
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        return try? JSONDecoder().decode(Library.self, from: data)
+        let decoder = JSONDecoder()
+        let box = RecoveredBox()
+        decoder.userInfo[Library.recoveredKey] = box
+        guard let library = try? decoder.decode(Library.self, from: data) else { return nil }
+        return (library, box.count)
     }
 
     /// Saves atomically, keeping one backup per day for two weeks. False when the file could not be written
@@ -232,7 +260,9 @@ struct Lossy<T: Decodable>: Decodable {
     private struct Skip: Decodable { init(from decoder: Decoder) throws {} }
     init(from decoder: Decoder) throws {
         var c = try decoder.unkeyedContainer()
+        if let count = c.count { values.reserveCapacity(count) }
         while !c.isAtEnd {
+            if (try? c.decodeNil()) == true { continue }
             if let v = try? c.decode(T.self) { values.append(v) } else { _ = try? c.decode(Skip.self) }
         }
     }
@@ -263,8 +293,23 @@ enum MerchantResolver {
     /// A statement line with what changes from one charge to the next (long runs of digits, reference
     /// marks) taken out: the way a payee is written, as opposed to one charge of it.
     static func spelling(_ description: String) -> String {
-        description.replacingOccurrences(of: "[0-9#*]{3,}", with: "", options: .regularExpression)
-            .split(separator: " ").joined(separator: " ")
+        // Fast single-pass scan replacing runs of >= 3 characters in [0-9#*] without NSRegularExpression overhead.
+        let scalars = Array(description.unicodeScalars)
+        var cleaned: [UnicodeScalar] = []
+        cleaned.reserveCapacity(scalars.count)
+        let isMark: (UnicodeScalar) -> Bool = { ($0.value >= 48 && $0.value <= 57) || $0.value == 35 || $0.value == 42 }
+        var i = 0
+        while i < scalars.count {
+            if isMark(scalars[i]) {
+                let start = i
+                while i < scalars.count && isMark(scalars[i]) { i += 1 }
+                if i - start < 3 { cleaned.append(contentsOf: scalars[start..<i]) }
+            } else {
+                cleaned.append(scalars[i])
+                i += 1
+            }
+        }
+        return String(String.UnicodeScalarView(cleaned)).split(separator: " ").joined(separator: " ")
     }
 
     /// - seen: the words already on the lines of a payee, by its key. A line only joins a payee on

@@ -16,7 +16,7 @@ enum PayeeSketch {
         guard days.count >= 2 else { return nil }
         let order = days.indices.sorted { days[$0] < days[$1] }
         let sorted = order.map { days[$0] }, first = sorted[0], last = sorted[sorted.count - 1], count = sorted.count
-        let span = calendar.dateComponents([.day], from: first, to: last).day ?? 0
+        let span = Int((last.timeIntervalSince(first) / 86_400).rounded())
         let monthYear = Date.FormatStyle.dateTime.month(.wide).year()
 
         // Only away from home.
@@ -32,20 +32,31 @@ enum PayeeSketch {
         // Come and gone, or just arrived.
         let quiet = calendar.dateComponents([.month], from: last, to: asOf).month ?? 0
         if count >= 4, quiet >= 18 { return "A regular until \(last.formatted(.dateTime.year()))" }
-        if (calendar.dateComponents([.day], from: first, to: asOf).day ?? 0) <= 60 { return "New since \(first.formatted(.dateTime.month(.wide)))" }
+        if Int((asOf.timeIntervalSince(first) / 86_400).rounded()) <= 60 { return "New since \(first.formatted(.dateTime.month(.wide)))" }
 
         // Like clockwork.
-        let gaps = zip(sorted, sorted.dropFirst()).map { calendar.dateComponents([.day], from: $0, to: $1).day ?? 0 }.sorted()
+        var gaps: [Int] = []
+        gaps.reserveCapacity(count - 1)
+        for i in 1..<count { gaps.append(Int((sorted[i].timeIntervalSince(sorted[i - 1]) / 86_400).rounded())) }
+        gaps.sort()
         let usual = gaps[gaps.count / 2]
         func steady(_ low: Int, _ high: Int) -> Bool { gaps.filter { $0 >= low && $0 <= high }.count * 10 >= gaps.count * 7 }
         if count >= 6, (27...33).contains(usual), steady(25, 35) { return "Every month, like clockwork" }
         if count >= 8, (6...8).contains(usual), steady(5, 9) { return "Every week, like clockwork" }
         if count >= 3, (350...380).contains(usual), steady(340, 390) { return "Once a year, in \(last.formatted(.dateTime.month(.wide)))" }
 
+        // Single calendar pass for weekday, month, and distinct year counts.
+        var byDay = [Int](repeating: 0, count: 8)
+        var byMonth = [Int](repeating: 0, count: 13)
+        var yearSet: Set<Int> = []
+        for day in sorted {
+            let parts = calendar.dateComponents([.year, .month, .weekday], from: day)
+            if let w = parts.weekday { byDay[w] += 1 }
+            if let m = parts.month { byMonth[m] += 1 }
+            if let y = parts.year { yearSet.insert(y) }
+        }
         // A day of the week.
         if count >= 8 {
-            var byDay = [Int](repeating: 0, count: 8)
-            for day in sorted { byDay[calendar.component(.weekday, from: day)] += 1 }
             if let top = (1...7).max(by: { byDay[$0] < byDay[$1] }), byDay[top] * 20 >= count * 11 {
                 return "\(calendar.weekdaySymbols[top - 1])s, mostly"
             }
@@ -53,10 +64,7 @@ enum PayeeSketch {
             if count >= 12, byDay[1] + byDay[7] == 0 { return "Weekdays only" }
         }
         // A time of year.
-        let years = Set(sorted.map { calendar.component(.year, from: $0) }).count
-        if count >= 4, years >= 2 {
-            var byMonth = [Int](repeating: 0, count: 13)
-            for day in sorted { byMonth[calendar.component(.month, from: day)] += 1 }
+        if count >= 4, yearSet.count >= 2 {
             if let top = (1...12).max(by: { byMonth[$0] < byMonth[$1] }), byMonth[top] * 10 >= count * 7 {
                 return "Every \(calendar.monthSymbols[top - 1])"
             }
@@ -95,7 +103,7 @@ enum ImportStory {
         let day = Date.FormatStyle.dateTime.month(.abbreviated).day()
         var out: [Line] = []
         if let from = new.map(\.date).min(), let to = new.map(\.date).max() {
-            let spent = bought.filter(\.countsAsSpending).reduce(0) { $0 + $1.amount }
+            let spent = new.filter(\.countsAsSpending).reduce(0) { $0 + $1.amount }
             out.append(Line(symbol: "calendar", text: "\(new.count) \(new.count == 1 ? "line" : "lines"), \(from.formatted(day)) to \(to.formatted(day))"
                             + (spent > 0.5 ? ": \(money(spent)) spent" : ""), charges: Set(new.map(\.id))))
         }

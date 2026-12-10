@@ -427,11 +427,18 @@ struct PremiereCard: View {
 
     @ViewBuilder private var finale: some View {
         let picture = DailyPicture.shared
+        let posters = MonthPictures.shared
+        let customPoster = month.flatMap { posters.picture(for: $0) }
         eyebrow(month == nil ? "And one more thing" : "One for the road")
-        if let image = picture.image {
-            Image(nsImage: image).resizable().aspectRatio(21.0 / 9.0, contentMode: .fit)
+        if let shown = customPoster?.image ?? picture.image {
+            Image(nsImage: shown).resizable().aspectRatio(21.0 / 9.0, contentMode: .fit)
                 .clipShape(.rect(cornerRadius: 20, style: .continuous))
                 .shadow(color: .black.opacity(0.2), radius: 18, y: 8)
+                .id(ObjectIdentifier(shown))
+                .transition(.opacity)
+        }
+        if let caption = customPoster?.info.caption {
+            Text(caption).font(.title3.italic()).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
         headline(month.map { "That was \($0.name). On to \($0.adding(1).name)." }
                  ?? (CloudAI.isEnabled ? "Every time you open the app, a new picture about something you really bought" : "Everything is added up"))
@@ -441,6 +448,10 @@ struct PremiereCard: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.extraLarge)
         .keyboardShortcut(.defaultAction)
+        .task(id: month?.key) {
+            guard let month, ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] == nil else { return }
+            await posters.ensure(month: month, store: store)
+        }
     }
 }
 

@@ -14,18 +14,34 @@ final class DerivedCache {
     private var ordersStamp = 0
     private var seenOrders = 0
     private var values: [String: Any] = [:]
+    private var orderValues: [String: Any] = [:]
 
     /// The order histories were laid out again (they change without the transactions changing).
+    /// Only clears order-derived entries so transaction caches stay warm across order refreshes.
     func ordersChanged() { ordersStamp += 1 }
+
+    private static func isOrderKey(_ key: String) -> Bool {
+        key.hasPrefix("order") || key.hasPrefix("shelf|") || key.hasPrefix("bought") || key.hasPrefix("restock")
+    }
 
     /// The value kept under `key`, made by `make` the first time it is asked for at this revision.
     func value<T>(_ key: String, for store: BudgetStore, make: () -> T) -> T {
         let current = store.revision, who = ObjectIdentifier(store)
-        if current != revision || who != owner || seenOrders != ordersStamp {
+        if current != revision || who != owner {
             values.removeAll(keepingCapacity: true)
+            orderValues.removeAll(keepingCapacity: true)
             revision = current
             owner = who
             seenOrders = ordersStamp
+        } else if seenOrders != ordersStamp {
+            orderValues.removeAll(keepingCapacity: true)
+            seenOrders = ordersStamp
+        }
+        if Self.isOrderKey(key) {
+            if let raw = orderValues[key], let kept = raw as? T { return kept }
+            let made = make()
+            orderValues[key] = made
+            return made
         }
         if let raw = values[key], let kept = raw as? T { return kept }
         let made = make()
@@ -33,8 +49,29 @@ final class DerivedCache {
         return made
     }
 
+    /// Seeds a value computed off the main thread, provided the store is still at the same revision.
+    func seed<T>(_ key: String, value: T, for store: BudgetStore, at expectedRevision: Int) {
+        guard store.revision == expectedRevision else { return }
+        let who = ObjectIdentifier(store)
+        if expectedRevision != revision || who != owner {
+            values.removeAll(keepingCapacity: true)
+            orderValues.removeAll(keepingCapacity: true)
+            revision = expectedRevision
+            owner = who
+            seenOrders = ordersStamp
+        }
+        if Self.isOrderKey(key) {
+            if orderValues[key] == nil { orderValues[key] = value }
+        } else if values[key] == nil {
+            values[key] = value
+        }
+    }
+
     /// Drops every kept value (used by benchmarks to time a cold pass).
-    func clear() { values.removeAll(keepingCapacity: true) }
+    func clear() {
+        values.removeAll(keepingCapacity: true)
+        orderValues.removeAll(keepingCapacity: true)
+    }
 }
 
 /// What a page was showing when the person left it, for the pages whose state lives in a view.
@@ -78,10 +115,12 @@ extension BudgetStore {
     /// The charges that match a filter and a search, in the order of `transactions`.
     func filteredTransactions(_ f: TransactionFilter, search: String) -> [Transaction] {
         cached("txn|\(f.cacheKey)|\(search)") {
-            let storyIDs: Set<UUID>? = f.storyID.flatMap { s in stories.first { $0.id == s }.map { Set($0.entryIDs) } }
-            return transactions.filter { t in
+            let storyIDs: Set<UUID>? = f.storyID.map { s in
+                stories.first { $0.id == s }.map { Set($0.entryIDs) } ?? []
+            }
+            let base: [Transaction] = f.month.map { transactions(inMonth: $0) } ?? transactions
+            return base.filter { t in
                 if let c = f.category, t.category != c { return false }
-                if let m = f.month, t.month != m { return false }
                 if let a = f.accountID, t.accountID != a { return false }
                 if let k = f.merchantKey, t.merchantKey != k { return false }
                 if let name = f.merchant, t.merchant != name { return false }
@@ -89,10 +128,10 @@ extension BudgetStore {
                 if let ids = f.ids, !ids.contains(t.id) { return false }
                 if f.needsCheck, !t.needsCheck { return false }
                 if !search.isEmpty {
-                    let hit = t.merchant.localizedCaseInsensitiveContains(search)
-                        || t.description.localizedCaseInsensitiveContains(search)
-                        || t.category.displayName.localizedCaseInsensitiveContains(search)
-                        || (t.note?.localizedCaseInsensitiveContains(search) ?? false)
+                    let hit = t.merchant.range(of: search, options: .caseInsensitive) != nil
+                        || t.description.range(of: search, options: .caseInsensitive) != nil
+                        || t.category.displayName.range(of: search, options: .caseInsensitive) != nil
+                        || (t.note?.range(of: search, options: .caseInsensitive) != nil)
                     if !hit { return false }
                 }
                 return true
@@ -108,10 +147,15 @@ extension BudgetStore {
     }
 
     /// The same, sorted as the table asks. Kept for each sort, so a selection change sorts nothing.
+    /// Fast-paths the default date sort (O(N) reverse instead of O(N log N) comparator sort).
     func sortedTransactions(_ f: TransactionFilter, search: String, by order: [KeyPathComparator<Transaction>]) -> [Transaction] {
         let how = order.map { "\($0.keyPath)\($0.order)" }.joined(separator: ",")
         return cached("txn-sorted|\(f.cacheKey)|\(search)|\(how)") {
-            filteredTransactions(f, search: search).sorted(using: order)
+            let rows = filteredTransactions(f, search: search)
+            if order.count == 1, order[0].keyPath == \Transaction.date {
+                return order[0].order == .reverse ? Array(rows.reversed()) : rows
+            }
+            return rows.sorted(using: order)
         }
     }
 

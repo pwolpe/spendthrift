@@ -122,11 +122,15 @@ struct OrderBook: Codable {
     /// written over, losing what the model had read and the pins and refunds.)
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        items = (try? c.decodeIfPresent(Lossy<OrderItem>.self, forKey: .items))?.values ?? []
-        matches = (try? c.decodeIfPresent(LossyDictionary<OrderMatch>.self, forKey: .matches))?.values ?? [:]
-        sorted = (try? c.decodeIfPresent(LossyDictionary<ItemSort>.self, forKey: .sorted))?.values
+        items = (try? c.decodeIfPresent([OrderItem].self, forKey: .items))
+            ?? (try? c.decodeIfPresent(Lossy<OrderItem>.self, forKey: .items))?.values ?? []
+        matches = (try? c.decodeIfPresent([String: OrderMatch].self, forKey: .matches))
+            ?? (try? c.decodeIfPresent(LossyDictionary<OrderMatch>.self, forKey: .matches))?.values ?? [:]
+        sorted = (try? c.decodeIfPresent([String: ItemSort].self, forKey: .sorted))
+            ?? (try? c.decodeIfPresent(LossyDictionary<ItemSort>.self, forKey: .sorted))?.values
         refunds = try? c.decodeIfPresent([String: Int].self, forKey: .refunds)
-        pins = (try? c.decodeIfPresent(LossyDictionary<Pin>.self, forKey: .pins))?.values
+        pins = (try? c.decodeIfPresent([String: Pin].self, forKey: .pins))
+            ?? (try? c.decodeIfPresent(LossyDictionary<Pin>.self, forKey: .pins))?.values
         reads = try? c.decodeIfPresent([String: String].self, forKey: .reads)
     }
 
@@ -372,6 +376,41 @@ enum OrderMatcher {
         func total(_ group: [Int]) -> Int { group.reduce(0) { $0 + items[$1].cents } }
         func gap(_ day: Int, _ group: [Int]) -> Int { abs(day - days[group[0]]) }
 
+        // 0. Pinned orders first, so an unrelated unpinned charge cannot steal a pinned order's items.
+        //    Only positive charges can claim items (refunds never match). When an order has several
+        //    pinned charges (e.g. split shipments), try exact shipment/day fits before taking remaining items.
+        if !pins.isEmpty {
+            var byOrder: [String: [Int]] = [:]
+            for i in items.indices where items[i].cents > 0 { byOrder[items[i].orderID, default: []].append(i) }
+            let pinnedCharges = everyCharge
+                .filter { $0.cents > 0 && pinnedOrder($0) != nil }
+                .sorted { ($0.date, $0.cents, $0.id.uuidString) < ($1.date, $1.cents, $1.id.uuidString) }
+            // Pass 0a: match pinned charges to exact shipments/dates within their pinned order.
+            for grouping in [{ (item: OrderItem) in item.shipment }, { (item: OrderItem) in item.date }] {
+                for charge in pinnedCharges where resultByID[charge.id] == nil {
+                    guard let order = pinnedOrder(charge), let all = byOrder[order] else { continue }
+                    let unclaimed = all.filter(free.contains)
+                    guard !unclaimed.isEmpty else { continue }
+                    let byGroup = Dictionary(grouping: unclaimed) { grouping(items[$0]) }
+                    let fits = byGroup.values.filter { total($0) == charge.cents }
+                    let cDay = dayNumber(charge.date)
+                    if let best = fits.min(by: { gap(cDay, $0) < gap(cDay, $1) }) {
+                        take(charge, best, .recorded)
+                    }
+                }
+            }
+            // Pass 0b: remaining pinned charges claim whatever is still free on that order (or share the order if already claimed by a co-pinned charge).
+            var given: [String: [Int]] = [:]
+            for charge in pinnedCharges where resultByID[charge.id] == nil {
+                guard let order = pinnedOrder(charge), let all = byOrder[order], !all.isEmpty else { continue }
+                let unclaimed = all.filter(free.contains)
+                let group = unclaimed.isEmpty ? (given[order] ?? all) : unclaimed
+                given[order] = group
+                resultByID[charge.id] = OrderMatch(items: group, kind: .recorded)
+                free.subtract(group)
+            }
+        }
+
         // 1. To the cent: one shipment, then everything an order shipped that day, then a whole order.
         let groupings: [(OrderItem) -> String] = [
             { $0.orderID + "|" + $0.shipment },
@@ -386,32 +425,25 @@ enum OrderMatcher {
             }
         }
 
-        // 1½. What the shop's own record says: this charge was for that order, whatever the amounts say.
-        //     It takes the order's items no exact match has claimed; a second charge for the same order
-        //     shows the same items.
-        if !pins.isEmpty {
-            var byOrder: [String: [Int]] = [:]
-            for i in items.indices where items[i].cents > 0 { byOrder[items[i].orderID, default: []].append(i) }
-            var given: [String: [Int]] = [:]
-            for charge in everyCharge.sorted(by: { ($0.date, $0.id.uuidString) < ($1.date, $1.id.uuidString) }) {
-                guard let order = pinnedOrder(charge), let all = byOrder[order], !all.isEmpty else { continue }
-                let unclaimed = all.filter(free.contains)
-                let group = unclaimed.isEmpty ? (given[order] ?? all) : unclaimed
-                given[order] = group
-                resultByID[charge.id] = OrderMatch(items: group, kind: .recorded)
-                free.subtract(group)
+        // 2. Groceries: weighed items, bag fees and tips move the charge off the items, so go by
+        //    the shipment's listed total first (then whole-order total, summing distinct shipments)
+        //    and accept the nearest one within a quarter (or $3).
+        func groceryListed(_ group: [Int]) -> Int {
+            var byShip: [String: [Int]] = [:]
+            for idx in group { byShip[items[idx].shipment, default: []].append(idx) }
+            return byShip.values.reduce(0) { sum, shipItems in
+                sum + (items[shipItems[0]].listedCents ?? total(shipItems))
             }
         }
-
-        // 2. Groceries: weighed items, bag fees and tips move the charge off the items, so go by
-        //    the order's listed total and accept the nearest one within a quarter (or $3).
-        for (ci, charge) in charges.enumerated() where charge.shop == .groceries && resultByID[charge.id] == nil {
-            let near = groups(charge, day: chargeDays[ci], before: 3, after: 2, by: { $0.orderID }).compactMap { group -> (off: Int, group: [Int])? in
-                let listed = items[group[0]].listedCents ?? total(group)
-                let off = abs(charge.cents - listed)
-                return off <= max(300, listed / 4) ? (off, group) : nil
+        for groceryKey in [{ (item: OrderItem) in item.orderID + "|" + item.shipment }, { (item: OrderItem) in item.orderID }] {
+            for (ci, charge) in charges.enumerated() where charge.shop == .groceries && resultByID[charge.id] == nil {
+                let near = groups(charge, day: chargeDays[ci], before: 3, after: 2, by: groceryKey).compactMap { group -> (off: Int, group: [Int])? in
+                    let listed = groceryListed(group)
+                    let off = abs(charge.cents - listed)
+                    return off <= max(300, listed / 4) ? (off, group) : nil
+                }
+                if let best = near.min(by: { $0.off < $1.off }) { take(charge, best.group, .approximate) }
             }
-            if let best = near.min(by: { $0.off < $1.off }) { take(charge, best.group, .approximate) }
         }
 
         // 3. A charge a little under a shipment: points or a gift balance paid the difference, and

@@ -10,7 +10,7 @@ struct CashFlowData {
         let amount: Double      // positive = money in, negative = money out
     }
     struct Line: Identifiable {
-        var id: String { key }
+        var id: String { "\(key)|\(category.rawValue)" }
         let key: String
         let name: String
         let category: Category
@@ -120,17 +120,17 @@ struct CashFlowData {
 
     /// Income, earned pay, and money invested, month by month, by the same definitions as the totals.
     @MainActor static func run(of months: [Month], in store: BudgetStore) -> [(income: Double, earned: Double, invested: Double)] {
-        let place = Dictionary(uniqueKeysWithValues: months.enumerated().map { ($1, $0) })
         var run = Array(repeating: (income: 0.0, earned: 0.0, invested: 0.0), count: months.count)
-        for t in store.transactions {
-            guard let i = place[t.month] else { continue }
-            switch t.lane {
-            case .everyday:
-                if t.isIncome { run[i].income -= t.amount; run[i].earned -= t.amount }
-                else if t.isUnsortedDeposit { run[i].income -= t.amount }
-            case .investments:
-                if t.amount > 0 { if !isLoanInterest(t) { run[i].invested += t.amount } } else if t.category == .investmentIncome { run[i].income -= t.amount }
-            case .taxes, .transfers: break
+        for (i, m) in months.enumerated() {
+            for t in store.transactions(inMonth: m) {
+                switch t.lane {
+                case .everyday:
+                    if t.isIncome { run[i].income -= t.amount; run[i].earned -= t.amount }
+                    else if t.isUnsortedDeposit { run[i].income -= t.amount }
+                case .investments:
+                    if t.amount > 0 { if !isLoanInterest(t) { run[i].invested += t.amount } } else if t.category == .investmentIncome { run[i].income -= t.amount }
+                case .taxes, .transfers: break
+                }
             }
         }
         return run
@@ -192,8 +192,9 @@ struct CashFlowData {
         self.period = period
         self.title = title
         self.ttmWindow = ttmWindow
-        let txns = store.transactions.filter { inPeriod($0.month) }
-        months = Array(Set(txns.map(\.month))).sorted()
+        let matchedMonths = store.months.filter(inPeriod)
+        let txns = store.transactions(inMonths: matchedMonths)
+        months = matchedMonths
         let monthSet = Set(months)
         let storyIDs = Set(store.stories.flatMap(\.entryIDs))
 
@@ -252,11 +253,12 @@ struct CashFlowData {
         self.bars = bars
 
         func lines(_ list: [Transaction]) -> [Line] {
+            struct Key: Hashable { let merchantKey: String; let category: Category }
             var out: [Line] = []
-            for (key, group) in Dictionary(grouping: list, by: \.merchantKey) {
+            for (k, group) in Dictionary(grouping: list, by: { Key(merchantKey: $0.merchantKey, category: $0.category) }) {
                 var moneyIn = 0.0, moneyOut = 0.0
                 for t in group { if t.amount < 0 { moneyIn -= t.amount } else { moneyOut += t.amount } }
-                out.append(Line(key: key, name: group[0].merchant, category: group[0].category, moneyIn: moneyIn, moneyOut: moneyOut))
+                out.append(Line(key: k.merchantKey, name: group[0].merchant, category: k.category, moneyIn: moneyIn, moneyOut: moneyOut))
             }
             out.sort { a, b in (a.moneyIn + a.moneyOut) > (b.moneyIn + b.moneyOut) }
             return out
@@ -304,10 +306,14 @@ struct CashFlowContent: View {
     }
 
     private func open(_ category: Category) {
-        if data.months.count == 1, let month = data.months.first {
+        let months = Set(data.months)
+        if category == .unsorted {
+            // "Deposits not labelled yet" sums only unsorted deposits (`isUnsortedDeposit`), not unsorted spending charges.
+            let ids = Set(store.transactions.filter { $0.isUnsortedDeposit && months.contains($0.month) }.map(\.id))
+            store.showCharges(TransactionFilter(ids: ids, title: "Deposits not labelled yet · \(data.title)"))
+        } else if data.months.count == 1, let month = data.months.first {
             store.showCharges(TransactionFilter(category: category, month: month))
         } else {
-            let months = Set(data.months)
             let ids = Set(store.transactions.filter { $0.category == category && months.contains($0.month) }.map(\.id))
             store.showCharges(TransactionFilter(ids: ids, title: "\(category.displayName) · \(data.title)"))
         }
@@ -336,21 +342,24 @@ private struct PurposeCard: View {
     }
 
     var body: some View {
+        let taxRefund = max(0, -data.taxes)
+        let taxPaid = max(0, data.taxes)
         let sources = [
             Part(name: "Salary & income", amount: data.earned, color: Category.income.color),
             Part(name: "Paid out by investments", amount: data.fromInvestments, color: Category.investmentIncome.color),
+            Part(name: "Tax refund", amount: taxRefund, color: Category.taxes.color),
             Part(name: "Sold or redeemed", amount: data.soldOrRedeemed, color: Category.investing.color.opacity(0.7)),
             Part(name: "Borrowed", amount: data.borrowed, color: Category.investmentLoan.color),
         ].filter { $0.amount > 0.5 }
         let uses = [
             Part(name: "Invested", amount: data.built, color: Theme.goldDeep, note: "still yours", kept: true),
-            Part(name: "Lived on", amount: data.spending, color: Theme.spent),
-            Part(name: "Income taxes", amount: data.taxes, color: Category.taxes.color),
-            Part(name: "Loan interest", amount: data.loanInterest, color: Category.investmentLoan.color.opacity(0.7)),
+            Part(name: "Lived on", amount: max(0, data.spending), color: Theme.spent),
+            Part(name: "Income taxes", amount: taxPaid, color: Category.taxes.color),
+            Part(name: "Loan interest", amount: max(0, data.loanInterest), color: Category.investmentLoan.color.opacity(0.7)),
         ].filter { $0.amount > 0.5 }
         let totalIn = sources.reduce(0) { $0 + $1.amount }, totalOut = uses.reduce(0) { $0 + $1.amount }
         let scale = max(totalIn, totalOut, 1)
-        let consumed = data.spending + data.taxes + data.loanInterest
+        let consumed = max(0, data.spending + taxPaid + max(0, data.loanInterest))
 
         Card {
             VStack(alignment: .leading, spacing: 20) {

@@ -9,7 +9,7 @@ extension BudgetStore {
         cached("payee-sketches") {
             guard let asOf = transactions.last?.date else { return [:] }
             var trip: [UUID: String] = [:]
-            for story in stories { for t in transactions(in: story) { trip[t.id] = story.name } }
+            for story in stories { for id in story.entryIDs { trip[id] = story.name } }
             var days: [String: [Date]] = [:], trips: [String: [String?]] = [:]
             for t in transactions where t.amount > 0 && !t.isTransfer {
                 days[t.merchant, default: []].append(t.date)
@@ -48,8 +48,17 @@ struct PlacesView: View {
     }
 
     /// Letters and digits only, so "barrys" finds "Barry's" and "wholefoods" finds "Whole Foods".
-    static func squeeze(_ text: String) -> String {
-        String(text.lowercased().folding(options: .diacriticInsensitive, locale: nil).filter { $0.isLetter || $0.isNumber })
+    nonisolated static func squeeze(_ text: String) -> String {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(text.utf8.count)
+        for b in text.utf8 {
+            if b >= 128 {
+                return String(text.lowercased().folding(options: .diacriticInsensitive, locale: nil).filter { $0.isLetter || $0.isNumber })
+            }
+            if b >= 65 && b <= 90 { bytes.append(b + 32) }
+            else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { bytes.append(b) }
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private func allPlacesInSpan() -> [Place] {
@@ -122,6 +131,11 @@ struct PlacesView: View {
         let finding = !store.placeSearch.trimmingCharacters(in: .whitespaces).isEmpty
         let query = Self.squeeze(store.placeSearch)
         let list = places(query: query)
+        // A name that matches is the answer. A payee found only by how a statement spells it
+        // ("amzn.com/bill" for "bill") is listed after, and kept out of the sum.
+        let named = finding ? list.filter { $0.squeezedName.contains(query) } : list
+        let spelled = finding ? list.filter { !$0.squeezedName.contains(query) } : []
+        let counted = named.isEmpty ? spelled : named
         MaybeScroll(scrolls: scrolls) {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -131,7 +145,7 @@ struct PlacesView: View {
                 }
                 HStack(spacing: 12) {
                     SearchField(prompt: "Find a payee: Pastis, Barry's, Amazon…", text: $store.placeSearch, autofocus: true) {
-                        if let first = list.first { store.showPlace(first.name) }
+                        if let first = counted.first { store.showPlace(first.name) }
                     }
                     Picker("When", selection: $store.placeSpan) {
                         ForEach(Span.allCases) { Text($0.rawValue).tag($0) }
@@ -147,11 +161,6 @@ struct PlacesView: View {
                              message: "Nothing matches “\(store.placeSearch)”\(store.placeSpan == .all ? "" : " in \(store.placeSpan.rawValue.lowercased())"). Try part of the name, or how it's spelled on your statement.",
                              art: "nothing")
                 } else {
-                    // A name that matches is the answer. A payee found only by how a statement spells it
-                    // ("amzn.com/bill" for "bill") is listed after, and kept out of the sum.
-                    let named = finding ? list.filter { $0.squeezedName.contains(query) } : list
-                    let spelled = finding ? list.filter { !$0.squeezedName.contains(query) } : []
-                    let counted = named.isEmpty ? spelled : named
                     if finding {
                         let visits = counted.reduce(0) { $0 + $1.visits }
                         HStack(alignment: .firstTextBaseline) {

@@ -10,6 +10,7 @@ extension BudgetStore {
         let trimmed = label?.trimmingCharacters(in: .whitespaces)
         library.accounts[i].apart = (trimmed?.isEmpty ?? true) ? nil : trimmed
         withAnimation(.snappy) { changed() }
+        if !orders.items.isEmpty { Task { await rematchOrders() } }
         if let name = library.accounts[i].apart {
             showToast("\(library.accounts[i].name) is kept apart as “\(name)”. It no longer counts in your spending or income.", symbol: "tray.full.fill")
         } else {
@@ -26,16 +27,22 @@ extension BudgetStore {
 
     func removeAccount(_ id: UUID) {
         guard let account = accounts.first(where: { $0.id == id }) else { return }
+        let removedEntries = Set(library.entries.filter { $0.accountID == id }.map(\.id))
         library.entries.removeAll { $0.accountID == id }
         library.accounts.removeAll { $0.id == id }
         // Its statements go too. They may be added again by hand as if never seen, but Downloads
         // doesn't offer them again: the account was taken out on purpose.
-        let gone = (library.sources ?? []).filter { $0.accountID == id }.map(\.id)
+        let gone = Set((library.sources ?? []).filter { $0.accountID == id }.map(\.id))
         library.importedHashes.subtract(gone)
         library.dismissedDownloads.formUnion(gone)
         forgetSources { $0.accountID == id }
+        if transactionFilter.accountID == id { transactionFilter.accountID = nil }
+        if let focus = statementFocus, gone.contains(focus.sourceID) { statementFocus = nil }
+        if let peek = originalPeek, removedEntries.contains(peek.entryID) { originalPeek = nil }
+        if let last = lastImport, last.accounts.contains(id) || !last.hashes.isDisjoint(with: gone) { lastImport = nil }
         pruneUnusedPlaces()
         withAnimation(.snappy) { changed() }
+        if !orders.items.isEmpty { Task { await rematchOrders() } }
         showToast("Removed \(account.name).", symbol: "trash.fill")
         refreshDownloads()
     }
@@ -46,6 +53,7 @@ extension BudgetStore {
         library.accounts[a].invertAmounts = !(library.accounts[a].invertAmounts ?? false)   // future statements too
         for i in library.entries.indices where library.entries[i].accountID == id { library.entries[i].amount.negate() }
         withAnimation(.snappy) { changed() }
+        if !orders.items.isEmpty { Task { await rematchOrders() } }
         showToast("Flipped. Purchases and payments are swapped for this account.", symbol: "arrow.up.arrow.down")
     }
 
@@ -68,11 +76,16 @@ extension BudgetStore {
     func refreshDownloads() {
         guard ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] == nil,
               ProcessInfo.processInfo.environment["SPENDTHRIFT_HOME"] == nil else { return }
+        downloadsGeneration += 1
+        let gen = downloadsGeneration
         let known = library.importedHashes.union(library.dismissedDownloads)
         let memory = paths.root.appendingPathComponent("downloads-seen.json")
         Task.detached(priority: .utility) {
             let found = Self.scanDownloads(excluding: known, memory: memory)
-            await MainActor.run { self.foundInDownloads(found) }
+            await MainActor.run {
+                guard self.downloadsGeneration == gen else { return }
+                self.foundInDownloads(found)
+            }
         }
     }
 

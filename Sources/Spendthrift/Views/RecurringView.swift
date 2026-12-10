@@ -41,6 +41,13 @@ struct RecurringView: View {
                       subtitle: (then == nil ? "\(active.count) \(active.count == 1 ? "thing that repeats" : "things that repeat")"
                                              : "\(active.count) \(active.count == 1 ? "thing" : "things") repeating then")
                                 + " · about \(Money.format(total / 12, cents: false)) a month")
+            if active.count >= 2 {
+                let audit = store.cached("recurring-audit|\(then ?? "now")") {
+                    RecurringBrief.build(active: active, ended: ended, asOfLabel: then)
+                }
+                BriefNote(cacheKey: "recurring-\(then ?? "now")", basis: audit.basis, facts: audit.facts,
+                          fallback: audit.fallback, system: RecurringBrief.system, eyebrow: "The audit")
+            }
             if active.isEmpty {
                 EmptyState(title: "Nothing repeats yet", message: "A bill or subscription shows up here once it has been charged three times, or twice a year apart.", art: "welcome")
             }

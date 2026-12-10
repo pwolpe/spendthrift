@@ -6,24 +6,34 @@ extension BudgetStore {
 
     /// Recent purchases for the daily picture: one per place, from the last two weeks of data.
     func recentHighlights() -> [DailyPicture.Highlight] {
-        let spending = transactions.filter { $0.countsAsSpending && $0.amount >= 3 && $0.category != .unsorted && !Self.isBankWords($0.merchant) }
-        guard let latest = spending.last?.date else { return [] }
+        guard let latest = transactions.last(where: { $0.countsAsSpending && $0.amount >= 3 && $0.category != .unsorted && !Self.isBankWords($0.merchant) })?.date else { return [] }
         let cutoff = latest.addingTimeInterval(-14 * 24 * 3600)
         var seen: Set<String> = []
-        return spending.filter { $0.date >= cutoff }.reversed().compactMap { t in
-            guard seen.insert(t.merchant).inserted else { return nil }
-            return DailyPicture.Highlight(merchant: t.merchant, category: t.category, amount: t.amount, date: t.date)
+        var out: [DailyPicture.Highlight] = []
+        for t in transactions.reversed() {
+            if t.date < cutoff { break }
+            guard t.countsAsSpending, t.amount >= 3, t.category != .unsorted, !Self.isBankWords(t.merchant) else { continue }
+            guard seen.insert(t.merchant).inserted else { continue }
+            let visits = charges(at: t.merchant).filter { $0.amount > 0 }.count
+            let item = orderDetail(for: t.id)?.items.max(by: { $0.cents < $1.cents })?.name
+            out.append(DailyPicture.Highlight(merchant: t.merchant, category: t.category, amount: t.amount, date: t.date,
+                                              entry: t.id, visitCount: max(1, visits), orderItem: item))
         }
+        return out
     }
 
     /// What was bought on this day in an earlier year, and on tomorrow's: the subjects of the
     /// daily picture, today's first. Empty until there is more than a year of statements.
     func memoryHighlights(_ now: Date = .now) -> [DailyPicture.Highlight] {
-        [now, now.addingTimeInterval(86_400)].compactMap { day in
-            guard let t = onThisDay(day)?.charge else { return nil }
+        [now, now.addingTimeInterval(86_400)].compactMap { (day: Date) -> DailyPicture.Highlight? in
+            guard let mem = onThisDay(day) else { return nil }
+            let t = mem.charge
             let trip = story(containing: t.id).flatMap { $0.kind == .trip ? $0 : nil }
+            let visits = charges(at: t.merchant).filter { $0.amount > 0 }.count
+            let item = orderDetail(for: t.id)?.items.max(by: { $0.cents < $1.cents })?.name
             return DailyPicture.Highlight(merchant: t.merchant, category: t.category, amount: t.amount, date: t.date,
-                                          trip: trip?.name, tripPlace: trip?.place, entry: t.id)
+                                          trip: trip?.name, tripPlace: trip?.place, entry: t.id,
+                                          visitCount: max(1, visits), yearsAgo: mem.years, orderItem: item)
         }
     }
 
@@ -40,7 +50,8 @@ extension BudgetStore {
             }
             var seen: Set<String> = []
             for t in charges.sorted(by: { $0.amount > $1.amount }) where seen.insert(t.merchant).inserted {
-                out.append(DailyPicture.Highlight(merchant: t.merchant, category: t.category, amount: t.amount, date: t.date, trip: story.name, tripPlace: story.place))
+                out.append(DailyPicture.Highlight(merchant: t.merchant, category: t.category, amount: t.amount, date: t.date,
+                                                  trip: story.name, tripPlace: story.place, entry: t.id))
                 if seen.count >= 4 { break }
             }
         }
@@ -83,7 +94,7 @@ extension BudgetStore {
 
     func dismissInsight(_ insight: Insight) {
         withAnimation { _ = library.dismissedInsights.insert(insight.id) }
-        changed()
+        savedOnly()
     }
 
     /// Bills and subscriptions: what repeats, as of the latest charge. Kept until the library changes.

@@ -21,9 +21,12 @@ final class BudgetStore {
     private(set) var missingStatements: [MissingStatements] = []
     var domainByName: [String: String] = [:]
     @ObservationIgnored private var spendingByMonth: [Month: [Transaction]] = [:]
-    @ObservationIgnored private var dateCache: [String: Date] = [:]
-    /// Where each transaction sits in `transactions`, made the first time something asks by id.
-    @ObservationIgnored private var indexByID: [UUID: Int]?
+    @ObservationIgnored private var transactionsByMonth: [Month: [Transaction]] = [:]
+    @ObservationIgnored private var dateCache: [String: (date: Date, month: Month, dayInt: Int)] = [:]
+    /// Sum of `transactions` amounts, kept from `rebuild()` so `glance` is O(1).
+    @ObservationIgnored var transactionsAmountSum: Double = 0
+    /// Where each transaction sits in `transactions`, built during `rebuild()`.
+    @ObservationIgnored private var indexByID: [UUID: Int] = [:]
     /// Goes up by one every time the library changes and everything derived from it is rebuilt.
     /// Anything worked out from transactions can be kept alongside the revision it was made at.
     @ObservationIgnored private(set) var revision = 0
@@ -32,18 +35,31 @@ final class BudgetStore {
     /// The charges an order history could explain, kept until the library next changes.
     @ObservationIgnored var orderChargeCache: [OrderMatcher.Charge]?
 
+    func containsTransaction(_ id: UUID) -> Bool { indexByID[id] != nil }
+
+    func transactions(inMonth month: Month) -> [Transaction] { transactionsByMonth[month] ?? [] }
+
+    func transactions(inMonths list: [Month]) -> [Transaction] {
+        if list.count == 1, let only = list.first { return transactionsByMonth[only] ?? [] }
+        var out: [Transaction] = []
+        for m in list { if let slice = transactionsByMonth[m] { out.append(contentsOf: slice) } }
+        return out
+    }
+
     /// The transactions with these ids, oldest first.
     func transactions(withIDs ids: some Sequence<UUID>) -> [Transaction] {
-        if indexByID == nil {
-            indexByID = Dictionary(transactions.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-        }
-        return Set(ids).compactMap { indexByID?[$0] }.sorted().map { transactions[$0] }
+        Set(ids).compactMap { indexByID[$0] }.sorted().map { transactions[$0] }
     }
 
     // UI state
     /// The sidebar section. Set directly, it is a fresh start; links inside pages use `navigate`.
     var selection: SidebarItem? = .overview {
-        didSet { if !isNavigating { route = []; overviewDetail = nil; history = [] } }
+        didSet {
+            if !isNavigating {
+                route = []; overviewDetail = nil; history = []
+                if selection == .orders { orderOnly = nil }
+            }
+        }
     }
     /// Pages opened over the section, the last one in front.
     var route: [Route] = []
@@ -153,6 +169,8 @@ final class BudgetStore {
     @ObservationIgnored var downloadPreviewing: Set<URL> = []
     @ObservationIgnored var downloadsWatcher: DispatchSourceFileSystemObject?
     @ObservationIgnored var downloadsDebounce: Task<Void, Never>?
+    @ObservationIgnored var downloadsGeneration = 0
+    @ObservationIgnored var importQueue: [(urls: [URL], automatic: Bool)] = []
     @ObservationIgnored private var cashflowWrite: Task<Void, Never>?
     @ObservationIgnored var relearnKeys: Set<String> = []
     @ObservationIgnored var relearnTask: Task<Void, Never>?
@@ -207,16 +225,28 @@ final class BudgetStore {
     private init() {
         Launch.mark("store begins")
         _ = Self.launchedAt   // a static is only set when first read: read it now, so it is the moment of launch
-        let (loaded, result) = Library.load(paths: paths)
+        let (loaded, result, prederived) = Library.load(paths: paths)
         library = loaded
         Launch.mark("library read (\(loaded.entries.count) entries)")
         CustomCategories.set(library.customCategories ?? [])
-        splitWiresByRecipient()
+        let wiresChanged = splitWiresByRecipient()
         Launch.mark("wires split")
-        joinSplitBankAccounts()
+        let accountsJoined = joinSplitBankAccounts()
         Launch.mark("accounts joined")
-        rebuild()
+        if let prederived, !wiresChanged, !accountsJoined {
+            applyDerived(prederived)
+        } else {
+            rebuild()
+        }
         Launch.mark("rebuilt")
+        // Pre-warm recurring charges off the main thread while the first frame draws so lower Overview cards arrive with zero pause.
+        if let latest = transactions.last?.date {
+            let all = transactions, at = revision
+            Task.detached(priority: .userInitiated) {
+                let rec = RecurringEngine.find(in: all, asOf: latest)
+                await MainActor.run { DerivedCache.shared.seed("recurring", value: rec, for: BudgetStore.shared, at: at) }
+            }
+        }
         switch result {
         case .restoredFromBackup(let date):
             let when = date.map { " from \($0.formatted(date: .abbreviated, time: .omitted))" } ?? ""
@@ -233,9 +263,16 @@ final class BudgetStore {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { BudgetStore.shared.saveNow(); BudgetStore.shared.saveOrdersNow(); CloudSpend.shared.saveNow(); BudgetStore.noteSeen() }
         }
-        Task { await sortRemaining() }
-        Task { await notePeriodsIfNeeded() }
-        Task { await loadOrders() }
+        // Background startup work waits until after the first frame is on screen so launch feels instant.
+        Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            await loadOrders()
+            await notePeriodsIfNeeded()
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            await sortRemaining()
+        }
         Launch.mark("store ready")
     }
 
@@ -298,25 +335,41 @@ final class BudgetStore {
     // MARK: - Deriving what the screens show
 
     /// Card issuers we can match between "paid from checking" and "statements added".
-    static let issuers: [(name: String, words: [String])] = [
+    nonisolated static let issuers: [(name: String, words: [String])] = [
         ("Chase", ["chase"]), ("American Express", ["american express", "amex"]), ("Citi", ["citi"]),
         ("Capital One", ["capital one"]), ("Coinbase", ["coinbase"]), ("Discover", ["discover"]),
         ("Apple Card", ["apple card"]), ("Barclays", ["barclays"]), ("Bank of America", ["bank of america"]),
         ("Wells Fargo", ["wells fargo"]), ("Synchrony", ["synchrony"]), ("U.S. Bank", ["u.s. bank", "us bank"]),
     ]
     /// Whole words only: "Citizens Bank" is not Citi, and a purchase is not a Chase.
-    private static let issuerTable = PhraseTable(issuers.flatMap { issuer in issuer.words.map { ($0, issuer.name) } })
-    static func issuer(in text: String) -> String? { issuerTable.firstMatch(in: text) }
+    nonisolated private static let issuerTable = PhraseTable(issuers.flatMap { issuer in issuer.words.map { ($0, issuer.name) } })
+    nonisolated static func issuer(in text: String) -> String? { issuerTable.firstMatch(in: text) }
 
-    private func rebuild() {
+    struct DerivedLibrary: @unchecked Sendable {
+        let transactions: [Transaction]
+        let setApart: [Transaction]
+        let months: [Month]
+        let reviewItems: [ReviewItem]
+        let cardCoverage: [CardCoverage]
+        let missingStatements: [MissingStatements]
+        let domainByName: [String: String]
+        let spendingByMonth: [Month: [Transaction]]
+        let transactionsByMonth: [Month: [Transaction]]
+        let indexByID: [UUID: Int]
+        let transactionsAmountSum: Double
+        let dateCache: [String: (date: Date, month: Month, dayInt: Int)]
+    }
+
+    nonisolated static func derive(from library: Library, seedDates: [String: (date: Date, month: Month, dayInt: Int)] = [:]) -> DerivedLibrary {
+        var dateCache = seedDates
         let accountNames = Dictionary(library.accounts.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        func date(_ s: String) -> Date? {
+        func dayInfo(_ s: String) -> (date: Date, month: Month, dayInt: Int)? {
             if let cached = dateCache[s] { return cached }
             guard let parsed = DateParsing.parse(s, format: "yyyy-MM-dd") else { return nil }
-            dateCache[s] = parsed
-            return parsed
+            let info = (parsed, Month(isoDay: s) ?? Month(date: parsed), Int(parsed.timeIntervalSinceReferenceDate / 86_400))
+            dateCache[s] = info
+            return info
         }
-        let day = { (d: Date) in Int(d.timeIntervalSinceReferenceDate / 86_400) }
 
         // Accounts kept apart (someone else's money looked after here) are built the same way but
         // never join the main list, so no total anywhere in the app can pick them up by accident.
@@ -332,12 +385,16 @@ final class BudgetStore {
         }
         var cardDays: [String: Set<Int>] = [:]
         var cardSpend: [String: Double] = [:]
+        var entryInfo: [(date: Date, month: Month, dayInt: Int)?] = []
+        entryInfo.reserveCapacity(library.entries.count)
         for e in library.entries {
-            guard let issuer = cardAccount[e.accountID], let d = date(e.date) else { continue }
-            cardDays[issuer, default: []].insert(day(d))
+            let info = dayInfo(e.date)
+            entryInfo.append(info)
+            guard let issuer = cardAccount[e.accountID], let info else { continue }
+            cardDays[issuer, default: []].insert(info.dayInt)
             if e.amount > 0 { cardSpend[issuer, default: 0] += e.amount }
         }
-        let tie = reconcileCards(cardAccount: cardAccount, cardDays: cardDays, excluding: apartAccounts)
+        let tie = reconcileCards(in: library, cardAccount: cardAccount, cardDays: cardDays, excluding: apartAccounts, dayOf: { dayInfo($0)?.dayInt })
         var coverage = tie.cards
 
         var list: [Transaction] = []
@@ -345,23 +402,26 @@ final class BudgetStore {
         var apartList: [Transaction] = []
         var monthSet: Set<Month> = []
         var spendingMap: [Month: [Transaction]] = [:]
+        var monthMap: [Month: [Transaction]] = [:]
         var accountMonthCounts: [UUID: [Month: Int]] = [:]
         var reviewBuckets: [String: (count: Int, total: Double)] = [:]
+        var idIndex: [UUID: Int] = [:]
+        idIndex.reserveCapacity(library.entries.count)
+        var amountSum = 0.0
         // Oldest first. Sorting where each line goes is far cheaper than sorting the finished lines.
-        let when = library.entries.map { date($0.date) }
-        let order = library.entries.indices.filter { when[$0] != nil }.sorted { (when[$0]!, $0) < (when[$1]!, $1) }
+        let order = library.entries.indices.filter { entryInfo[$0] != nil }.sorted { (entryInfo[$0]!.dayInt, $0) < (entryInfo[$1]!.dayInt, $1) }
         for index in order {
             let e = library.entries[index]
-            guard let date = when[index] else { continue }
+            guard let dInfo = entryInfo[index] else { continue }
             let info = library.merchants[e.merchantKey]
             let unchecked = info?.isUnconfirmedGuess ?? true
             var category = e.override ?? info?.category ?? .unsorted
             // A payment to a card is a plain transfer only when it ties to that card's statements;
             // otherwise the payment is the only record of the spending, and has to count.
             if tie.covered[e.id] == false { category = .uncoveredCards }
-            let month = Month(isoDay: e.date) ?? Month(date: date)
+            let month = dInfo.month
             var txn = Transaction(
-                id: e.id, date: date, month: month, description: e.description, amount: e.amount,
+                id: e.id, date: dInfo.date, month: month, description: e.description, amount: e.amount,
                 merchant: info?.name ?? KeywordExtractor.displayName(for: e.description), merchantKey: e.merchantKey,
                 category: category,
                 account: accountNames[e.accountID] ?? "", accountID: e.accountID,
@@ -371,8 +431,11 @@ final class BudgetStore {
             if apartAccounts.contains(e.accountID) {
                 apartList.append(txn)
             } else {
+                idIndex[txn.id] = list.count
                 list.append(txn)
+                amountSum += txn.amount
                 monthSet.insert(month)
+                monthMap[month, default: []].append(txn)
                 if txn.countsAsSpending { spendingMap[month, default: []].append(txn) }
                 accountMonthCounts[e.accountID, default: [:]][month, default: 0] += 1
                 if txn.needsCheck {
@@ -382,22 +445,14 @@ final class BudgetStore {
                 }
             }
         }
-        setApart = apartList
         for issuer in coverage.keys {
             coverage[issuer]?.statementSpend = cardSpend[issuer] ?? 0
             coverage[issuer]?.accounts = library.accounts.filter { cardAccount[$0.id] == issuer }.map(\.name)
         }
-        cardCoverage = coverage.values.sorted { $0.paid > $1.paid }
+        let sortedCoverage = coverage.values.sorted { $0.paid > $1.paid }
         var domains: [String: String] = [:]
         for info in library.merchants.values { if let d = info.domain, !d.isEmpty { domains[info.name] = d } }
-        domainByName = domains
-        transactions = list
-        indexByID = nil
-        storyCache = nil; storyOfEntry = nil
-        revision += 1
-        orderChargeCache = nil
-        months = monthSet.sorted()
-        spendingByMonth = spendingMap
+        let sortedMonths = monthSet.sorted()
 
         // Which months is each account missing? A hole in the middle of an account that's normally
         // busy, or an account that has fallen more than a month behind the others.
@@ -418,21 +473,47 @@ final class BudgetStore {
                 var m = first.adding(1)
                 while m < last { if counts[m] == nil { gaps.append(m) }; m = m.adding(1) }
             }
-            if let newest = months.last {
+            if let newest = sortedMonths.last {
                 var m = last.adding(1)
                 while m < newest, gaps.count < 12 { gaps.append(m); m = m.adding(1) }
             }
             if !gaps.isEmpty { missing.append(MissingStatements(accountID: account.id, account: account.name, months: gaps)) }
         }
-        missingStatements = missing
 
         var items: [ReviewItem] = []
         for (key, bucket) in reviewBuckets {
             guard let info = library.merchants[key] else { continue }
             items.append(ReviewItem(key: key, info: info, count: bucket.count, total: bucket.total))
         }
-        reviewItems = items.sorted { abs($0.total) > abs($1.total) }
+        items.sort { abs($0.total) > abs($1.total) }
+        return DerivedLibrary(transactions: list, setApart: apartList, months: sortedMonths, reviewItems: items,
+                              cardCoverage: sortedCoverage, missingStatements: missing, domainByName: domains,
+                              spendingByMonth: spendingMap, transactionsByMonth: monthMap, indexByID: idIndex,
+                              transactionsAmountSum: amountSum, dateCache: dateCache)
+    }
+
+    private func applyDerived(_ d: DerivedLibrary) {
+        dateCache = d.dateCache
+        setApart = d.setApart
+        cardCoverage = d.cardCoverage
+        domainByName = d.domainByName
+        transactions = d.transactions
+        transactionsAmountSum = d.transactionsAmountSum
+        indexByID = d.indexByID
+        storyCache = nil; storyOfEntry = nil
+        revision += 1
+        orderChargeCache = nil
+        if !orders.items.isEmpty { refreshOrderRows() }
+        months = d.months
+        spendingByMonth = d.spendingByMonth
+        transactionsByMonth = d.transactionsByMonth
+        missingStatements = d.missingStatements
+        reviewItems = d.reviewItems
         writeCashflow()
+    }
+
+    private func rebuild() {
+        applyDerived(Self.derive(from: library, seedDates: dateCache))
     }
 
     /// Keeps `Exports/cashflow.json` in step with the library (see `CashflowExport`). Several rebuilds in

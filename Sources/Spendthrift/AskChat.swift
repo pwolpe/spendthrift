@@ -128,7 +128,7 @@ enum ChatAnalyst {
         - show: the single query whose rows are most useful to look at. chart: "bar", "line" (for months or weeks), or "none".
 
         Today is \(Date.now.formatted(.dateTime.year().month(.wide).day())). The data covers \(first) to \(last). \
-        "This year" is \(Month(date: .now).year). Accounts: \(store.accounts.map { Redactor.accountLabel($0.name) }.joined(separator: "; ")).
+        "This year" is \(Month(date: .now).year). Accounts: \(store.accounts.filter { $0.apart == nil }.map { Redactor.accountLabel($0.name) }.joined(separator: "; ")).
         Trips and events on record: \(trips.isEmpty ? "none" : trips).
 
         If the person is not asking anything but telling you to CHANGE how something is filed or named, reply with \
@@ -166,6 +166,7 @@ enum ChatAnalyst {
         var items: [BudgetStore.OrderRow] = []
         var ofItems = false
         var flip = false
+        var isAverage = false
     }
 
     /// The same computing, over what was inside the orders.
@@ -223,8 +224,10 @@ enum ChatAnalyst {
         }.map { Set($0.entryIDs) }
         let storyOf: [UUID: String] = q.groupBy == "trip"
             ? Dictionary(store.stories.flatMap { s in s.entryIDs.map { ($0, s.name) } }, uniquingKeysWith: { a, _ in a }) : [:]
-        // Money coming in is stored as negative; show income and "in" questions as positive amounts.
-        let flip = q.lane == "income" || q.direction == "in"
+        // Money coming in is stored as negative; show income, investment-income and "in" questions as positive amounts.
+        let incomeCategories: Set<Category> = [.income, .investmentIncome]
+        let onlyIncomeCategories = !q.categories.isEmpty && q.categories.allSatisfy(incomeCategories.contains)
+        let flip = q.lane == "income" || q.direction == "in" || (onlyIncomeCategories && q.direction != "out")
         let matches = store.transactions.filter { t in
             if !q.categories.isEmpty { guard q.categories.contains(t.category) else { return false } }
             else {
@@ -233,14 +236,15 @@ enum ChatAnalyst {
                 case "investments": guard t.lane == .investments else { return false }
                 case "taxes": guard t.lane == .taxes else { return false }
                 case "transfers": guard t.lane == .transfers else { return false }
-                case "all": break
+                // Exclude internal transfers/card payments from "all" so credit card spending isn't double-counted.
+                case "all": guard t.lane != .transfers else { return false }
                 default: guard t.countsAsSpending else { return false }
                 }
             }
             if let from = q.from, t.date < from { return false }
             if let to = q.to, t.date > to { return false }
             if let p = q.place, !(t.merchant.localizedCaseInsensitiveContains(p) || t.description.localizedCaseInsensitiveContains(p) || (t.note?.localizedCaseInsensitiveContains(p) ?? false)) { return false }
-            if let a = q.account, !t.account.localizedCaseInsensitiveContains(a) { return false }
+            if let a = q.account, !(t.account.localizedCaseInsensitiveContains(a) || Redactor.accountLabel(t.account).localizedCaseInsensitiveContains(a)) { return false }
             if let ids = tripIDs, !ids.contains(t.id) { return false }
             if q.trip != nil, tripIDs == nil { return false }
             if q.direction == "out", t.amount <= 0 { return false }
@@ -257,7 +261,7 @@ enum ChatAnalyst {
         func key(_ t: Transaction) -> (sort: String, label: String)? {
             switch q.groupBy {
             case "category": return (t.category.rawValue, t.category.displayName)
-            case "place": return (t.merchantKey, t.merchant)
+            case "place": return (t.merchant.lowercased(), t.merchant)
             case "month": return (t.month.key, t.month.title)
             case "week":
                 let start = calendar.dateInterval(of: .weekOfYear, for: t.date)?.start ?? t.date
@@ -292,17 +296,20 @@ enum ChatAnalyst {
         }.count
         let monthsInRange = max(1, coveredMonths > 0 ? coveredMonths : Set(matches.map(\.month)).count)
         let isMoney = q.measure != "count"
-        let shownTotal = q.measure == "average" ? total / Double(monthsInRange) : (q.measure == "count" ? Double(matches.count) : total)
+        let isAverage = q.measure == "average"
+        let averageGroups = isAverage && !["month", "week"].contains(q.groupBy)
+        let shownTotal = isAverage ? total / Double(monthsInRange) : (q.measure == "count" ? Double(matches.count) : total)
         return Computed(name: q.name, total: shownTotal, count: matches.count,
-                        groups: groups.map { ($0.label, q.measure == "count" ? Double($0.count) : $0.value, $0.count, $0.category) },
+                        groups: groups.map { ($0.label, q.measure == "count" ? Double($0.count) : (averageGroups ? $0.value / Double(monthsInRange) : $0.value), $0.count, $0.category) },
                         transactions: Array(matches.sorted { abs($0.amount) > abs($1.amount) }.prefix(q.measure == "list" || q.groupBy == "none" ? q.top : 0)),
-                        isMoney: isMoney, flip: flip)
+                        isMoney: isMoney, flip: flip, isAverage: isAverage)
     }
 
     private static func describe(_ c: Computed) -> [String: Any] {
         let money = { (v: Double) in Money.format(v) }
+        let totalKey = c.isMoney ? (c.isAverage ? "monthly_average" : "total") : "count"
         var out: [String: Any] = ["name": c.name, "transactions_matched": c.count,
-                                  c.isMoney ? "total" : "count": c.isMoney ? money(c.total) : String(Int(c.total))]
+                                  totalKey: c.isMoney ? money(c.total) : String(Int(c.total))]
         if !c.groups.isEmpty {
             out["groups"] = c.groups.map { ["label": $0.label, "value": c.isMoney ? money($0.value) : String(Int($0.value)), "charges": $0.count] as [String: Any] }
         }
@@ -360,26 +367,43 @@ enum ChatAnalyst {
         let notes = store.allNotes(limit: 25)
         let notesText = notes.isEmpty ? "" : "\n\nNotes the person wrote (context only; take no dollar amounts from them):\n" + notes.joined(separator: "\n")
         let writer = """
-        You are the voice of Spendthrift, a friendly personal spending app. Answer the question in one to three \
-        plain sentences, like a sharp friend who has looked at the numbers. Lead with the answer.
-        Use ONLY the figures provided. Copy every dollar amount exactly as written, cents included; never round, add, \
-        subtract or work out a percentage yourself. To compare two things, state both amounts. If the figures show \
-        nothing matched, say so simply and suggest what to try. No lists, no headings, no emoji.
+        You are the voice of Spendthrift, a friendly personal spending app. Reply with JSON only: \
+        {"answer": "...", "followups": ["...", "..."]}.
+        answer: one to three plain sentences answering the question, like a sharp friend who has looked at the numbers. \
+        Lead with the answer. Use ONLY the figures provided. Copy every dollar amount exactly as written, cents included; \
+        never round, add, subtract or work out a percentage yourself. To compare two things, state both amounts. If the \
+        figures show nothing matched, say so simply and suggest what to try. No lists, no headings, no emoji. \
         Figures marked as from the order history are things that were ordered: say "ordered" or "bought", not \
         "charged", and give the date when the question is about when.
+        followups: two short, natural follow-up questions the person might want to ask next based on this answer \
+        (each under 52 characters, no dollar amounts, no percentages).
         """
         let conversationText = conversation
-        let written = await Timeout.run(45) {
+        let rawWritten = await Timeout.run(45) {
             try? await CloudAI.complete(job: "Answering questions", system: writer, user: "\(conversationText)Question: \(question)\n\nFigures computed by the app:\n\(factsText)\(notesText)",
-                                        json: false, maxTokens: 4_000, temperature: 0.3, timeout: 40)
+                                        json: true, maxTokens: 4_000, temperature: 0.3, timeout: 40)
         }?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Every dollar amount in the answer must be one the app computed.
-        let allowed = Set(dollarAmounts(in: factsText))
-        var headline = written ?? ""
-        if headline.isEmpty || !dollarAmounts(in: headline).allSatisfy(allowed.contains) {
+        var parsedAnswer: String?
+        var followups: [String] = []
+        if let rawWritten, let obj = CloudAI.object(from: rawWritten), let text = obj["answer"] as? String {
+            parsedAnswer = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let list = obj["followups"] as? [String] {
+                followups = list
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty && $0.count <= 58 && Self.dollarAmounts(in: $0).isEmpty && Self.percentages(in: $0).isEmpty }
+                    .prefix(2)
+                    .map { $0 }
+            }
+        } else {
+            parsedAnswer = rawWritten
+        }
+
+        // Every dollar amount and percentage in the answer must be one the app computed.
+        var headline = parsedAnswer ?? ""
+        if headline.isEmpty || !Self.numbersAreGrounded(headline, in: factsText) {
             headline = shown.count == 0 ? "I didn't find anything that matches."
-                : (shown.isMoney ? "\(shown.name): \(Money.format(shown.total)) across \(shown.count) \(shown.count == 1 ? "charge" : "charges")."
+                : (shown.isMoney ? "\(shown.name): \(Money.format(shown.total))\(shown.isAverage ? " a month" : "") across \(shown.count) \(shown.count == 1 ? "charge" : "charges")."
                                  : "\(shown.name): \(Int(shown.total)).")
         }
 
@@ -406,14 +430,31 @@ enum ChatAnalyst {
         answer.chart = bars
         answer.chartIsLine = (plan["chart"] as? String) == "line"
         answer.understood = queries.map(\.name).joined(separator: " · ")
+        answer.followups = followups
         return (answer, Turn(question: question, plan: String(planReply.prefix(1_500)), answer: headline))
     }
 
-    private static let dollarRE = try! NSRegularExpression(pattern: #"\$[\d,]*\d(?:\.\d{2})?"#)
+    private static let dollarRE = try! NSRegularExpression(
+        pattern: #"(?:[-−]?(?:[\$£€¥₹]\s?|(?:USD|EUR|GBP|CAD|AUD|CHF)\s+)[\d,]*\d(?:\.\d+)?(?:\s?(?:[kKmMbB]\b|(?:thousand|million|billion)\b))?|\b[-−]?[\d,]*\d(?:\.\d+)?\s+(?:dollars|euros|pounds)\b)"#,
+        options: .caseInsensitive)
+    private static let percentRE = try! NSRegularExpression(pattern: #"\b\d+(?:\.\d+)?%"#)
 
-    /// "$1,234.56" style amounts in a piece of text.
+    /// Currency amounts in a piece of text (including sign, decimals, non-USD symbols, and scale suffixes like "$500k").
     static func dollarAmounts(in text: String) -> [String] {
         dollarRE.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+    }
+
+    /// Percentage tokens ("24%", "12.5%") in a piece of text.
+    static func percentages(in text: String) -> [String] {
+        percentRE.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+    }
+
+    /// True when every dollar amount and every percentage in `text` appears verbatim in `facts`.
+    static func numbersAreGrounded(_ text: String, in facts: String) -> Bool {
+        let allowedDollars = Set(dollarAmounts(in: facts))
+        guard dollarAmounts(in: text).allSatisfy(allowedDollars.contains) else { return false }
+        let allowedPercents = Set(percentages(in: facts))
+        return percentages(in: text).allSatisfy(allowedPercents.contains)
     }
 }
 
@@ -496,11 +537,11 @@ enum ChatAction: Hashable {
     /// Does it, and says what was done.
     @MainActor
     func perform() -> String {
-        Self.removeSnapshot(for: self)
         let store = BudgetStore.shared
         let keys = Set(store.charges(at: payee).map(\.merchantKey))
         // The payee may have been combined or renamed since the question was put: say so, and change nothing.
         guard !keys.isEmpty else { return "I can't find \(payee) any more (it may have been combined with another payee), so nothing was changed." }
+        Self.removeSnapshot(for: self)
         var snapshot = Snapshot()
         for key in keys {
             if let info = store.library.merchants[key] { snapshot.records[key] = (info.name, info.category, info.source, info.confirmed) }

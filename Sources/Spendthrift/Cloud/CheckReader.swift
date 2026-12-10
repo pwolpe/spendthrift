@@ -1,13 +1,14 @@
 import Foundation
 import PDFKit
 import AppKit
+import Vision
 
 // MARK: - Reading the pictures of paid checks
 
 /// A statement says "Check #109 $175,000" and nothing more; the picture of the check, printed on a
 /// later page, says who it was written to and what for. The model reads those pictures.
-/// What is sent is the picture of that one page. Asked for back: number, amount, payee, memo,
-/// and never the account, routing or Social Security numbers written on a check.
+/// Before any check image leaves the Mac, Vision locates and paints black bars over the account
+/// holder's name, street address, city/ZIP, MICR routing & account numbers, and SSNs/phones/emails.
 enum CheckReader {
     struct Check: Sendable {
         var number: String
@@ -20,6 +21,8 @@ enum CheckReader {
 
     private static let checkPageRE = try! NSRegularExpression(pattern: #"(?i)check images|check ?# ?\d+ +date +\d|#0{3,}\d+ +\$[\d,]+\.\d\d"#)
     private static let sensitiveNumberRE = try! NSRegularExpression(pattern: #"\b\d{3}-?\d{2}-?\d{4}\b|\b\d{8,}\b"#)
+    private static let captionRE = try! NSRegularExpression(pattern: #"(?i)\bcheck\s*#|\bamount\s*\$|\$\s*[\d,]+\.\d{2}\b"#)
+    private static let micrDigitsRE = try! NSRegularExpression(pattern: #"[⑆⑇⑈⑉]|(?:\d[\s|:;\-]*){8,}"#)
 
     private static func stripSensitive(_ s: String) -> String {
         sensitiveNumberRE.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
@@ -34,11 +37,92 @@ enum CheckReader {
         }.prefix(4).map { $0 }
     }
 
-    @MainActor static func picture(of page: PDFPage) -> Data? {
+    /// Extracts holder names from the statement's first few pages so they can be masked out of check images.
+    static func holderNames(in document: PDFDocument) -> Set<String> {
+        let head = (0..<min(document.pageCount, 3)).compactMap { document.page(at: $0)?.string }.joined(separator: "\n")
+        return Redactor.holderNames(in: head)
+    }
+
+    /// Visually masks account holder names, addresses, MICR routing/account numbers, SSNs, phones, and emails.
+    /// Returns nil if Vision OCR fails, so an unredacted check image never leaves the Mac.
+    nonisolated static func redact(_ cgImage: CGImage, holderNames: Set<String> = []) -> CGImage? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        guard (try? VNImageRequestHandler(cgImage: cgImage).perform([request])) != nil else { return nil }
+        let seen = (request.results ?? []).compactMap { obs in obs.topCandidates(1).first.map { (box: obs.boundingBox, text: $0.string) } }
+
+        let nameTokens: [String] = holderNames.flatMap { full -> [String] in
+            let parts = full.split(whereSeparator: \.isWhitespace).map(String.init)
+            var out = [full.lowercased()]
+            if let last = parts.last, last.count >= 3 { out.append(last.lowercased()) }
+            return out
+        }
+
+        var masks: [CGRect] = []
+        var addressBoxes: [CGRect] = []
+
+        for item in seen {
+            let t = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            let ns = NSRange(t.startIndex..., in: t)
+            let isCaption = captionRE.firstMatch(in: t, range: ns) != nil
+            let isAddress = Redactor.isAddressLine(t)
+            let normalized = t.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let hasSensitiveNumber = !isCaption && (
+                micrDigitsRE.firstMatch(in: t, range: ns) != nil
+                || sensitiveNumberRE.firstMatch(in: t, range: ns) != nil
+                || Redactor.scrub(normalized) != normalized
+            )
+            let lower = t.lowercased()
+            let hasHolder = !isCaption && nameTokens.contains { token in
+                lower.range(of: "\\b" + NSRegularExpression.escapedPattern(for: token) + "\\b", options: .regularExpression) != nil
+            }
+            if isAddress {
+                addressBoxes.append(item.box)
+                masks.append(item.box)
+            } else if hasSensitiveNumber || hasHolder {
+                masks.append(item.box)
+            }
+        }
+
+        // Also mask the line directly above any detected street address on the check (the printed account holder's name).
+        for addr in addressBoxes {
+            for item in seen {
+                let t = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty, captionRE.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) == nil else { continue }
+                let dy = item.box.minY - addr.maxY
+                let sameColumn = abs(item.box.minX - addr.minX) < max(addr.width, 0.12)
+                if dy >= -0.005, dy <= max(addr.height * 2.2, 0.03), sameColumn {
+                    masks.append(item.box)
+                }
+            }
+        }
+
+        let w = cgImage.width, h = cgImage.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        for box in masks {
+            let padX = max(CGFloat(w) * 0.006, 6), padY = max(CGFloat(h) * 0.004, 4)
+            let rect = CGRect(x: box.minX * CGFloat(w) - padX,
+                              y: box.minY * CGFloat(h) - padY,
+                              width: box.width * CGFloat(w) + padX * 2,
+                              height: box.height * CGFloat(h) + padY * 2)
+            ctx.fill(rect)
+        }
+        return ctx.makeImage()
+    }
+
+    @MainActor static func picture(of page: PDFPage, holderNames: Set<String> = []) -> Data? {
         let bounds = page.bounds(for: .mediaBox)
         let scale = 1_700 / max(bounds.width, 1)
-        let image = page.thumbnail(of: NSSize(width: bounds.width * scale, height: bounds.height * scale), for: .mediaBox)
-        return IconRenderer.png(image)
+        let size = NSSize(width: bounds.width * scale, height: bounds.height * scale)
+        let image = page.thumbnail(of: size, for: .mediaBox)
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let redacted = redact(cg, holderNames: holderNames) else { return nil }
+        return IconRenderer.png(NSImage(cgImage: redacted, size: size))
     }
 
     static func read(_ picture: Data) async -> [Check]? {

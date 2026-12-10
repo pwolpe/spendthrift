@@ -151,8 +151,10 @@ private struct BudgetRow: View {
                 Text("Worked out: \(Money.format(computed, cents: false))").font(.callout).foregroundStyle(.secondary)
             }
             HStack {
-                if line.isOverride, line.computed != nil {
-                    Button("Set Automatically") { store.setBudget(line.category, to: nil); editing = false }
+                if line.isOverride {
+                    Button(line.computed != nil ? "Set Automatically" : "Remove Custom Budget") {
+                        store.setBudget(line.category, to: nil); editing = false
+                    }
                 }
                 Spacer()
                 Button("Set", action: save).keyboardShortcut(.defaultAction)

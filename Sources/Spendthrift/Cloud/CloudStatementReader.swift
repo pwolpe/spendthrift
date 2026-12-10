@@ -7,6 +7,7 @@ enum CloudStatementReader {
         var rows: [CanonicalRow]
         /// True when the rows add up to the section totals printed on the statement.
         var verified: Bool
+        var removedAdjustments: Double = 0
     }
 
     private static let system = """
@@ -87,12 +88,16 @@ enum CloudStatementReader {
                     for t in (object["transactions"] as? [[String: Any]]) ?? [] {
                         guard let dateText = t["date"] as? String, DateParsing.parse(dateText, format: "yyyy-MM-dd") != nil,
                               let amount = (t["amount"] as? Double) ?? (t["amount"] as? String).flatMap(MoneyParsing.parse), amount != 0,
-                              let description = (t["description"] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
-                              description.filter(\.isLetter).count >= 2 else { continue }
+                              let rawDesc = (t["description"] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " "),
+                              !rawDesc.isEmpty else { continue }
+                        let section = (t["section"] as? String)?.lowercased() ?? ""
+                        let isNumericCheck = (section.contains("check") || rawDesc.hasPrefix("#")) && rawDesc.contains(where: \.isNumber)
+                        let description = isNumericCheck && rawDesc.filter(\.isLetter).isEmpty ? "Check #\(rawDesc.filter(\.isNumber))" : rawDesc
+                        guard description.filter(\.isLetter).count >= 2 || description.filter(\.isNumber).count >= 2 else { continue }
                         let out = ((t["direction"] as? String) ?? "out").lowercased() != "in"
-                        chunkRows.append(CanonicalRow(date: String(DateParsing.clean(dateText).prefix(10)), description: description,
-                                                      amount: ((out ? abs(amount) : -abs(amount)) * 100).rounded() / 100))
-                        if let section = (t["section"] as? String)?.lowercased(), !section.isEmpty { chunkSums[section, default: 0] += abs(amount) }
+                        let signed = ((out ? abs(amount) : -abs(amount)) * 100).rounded() / 100
+                        chunkRows.append(CanonicalRow(date: String(DateParsing.clean(dateText).prefix(10)), description: description, amount: signed))
+                        if !section.isEmpty { chunkSums[section, default: 0] += signed }
                     }
                     for total in (object["totals"] as? [[String: Any]]) ?? [] {
                         guard let section = (total["section"] as? String)?.lowercased(),
@@ -113,20 +118,32 @@ enum CloudStatementReader {
         guard !failed else { return nil }
         var rows: [CanonicalRow] = []
         var sums: [String: Double] = [:], totals: [String: Double] = [:]
+        var chunkMatched = 0, chunkMismatched = 0
         for piece in pieces.compactMap({ $0 }) {
             rows.append(contentsOf: piece.rows)
             for (k, v) in piece.sums { sums[k, default: 0] += v }
-            for (k, v) in piece.totals { totals[k] = v }
+            for (k, v) in piece.totals {
+                // If a chunk carries both its own subtotal and rows that tie to it (e.g. per-cardholder "new charges"),
+                // sum the subtotals across chunks instead of overwriting earlier chunks' totals.
+                if let existing = totals[k], abs(abs(piece.sums[k] ?? 0) - v) < 0.005 {
+                    totals[k] = existing + v
+                } else {
+                    totals[k] = v
+                }
+            }
         }
         guard !rows.isEmpty else { return nil }
-        // Verified = at least one printed total matched and none disagreed.
+        // Verified = at least one printed total matched and none disagreed (including printed totals with no parsed rows).
         let sortedSumKeys = sums.keys.sorted()
-        var matched = 0, mismatched = 0
         for (section, printed) in totals {
             let sum = sums[section] ?? sortedSumKeys.first(where: { $0.contains(section) || section.contains($0) }).flatMap { sums[$0] }
-            guard let sum else { continue }
-            if abs(sum - printed) < 0.005 { matched += 1 } else { mismatched += 1 }
+            guard let sum else {
+                if printed > 0.005 { chunkMismatched += 1 }
+                continue
+            }
+            if abs(abs(sum) - printed) < 0.005 { chunkMatched += 1 } else { chunkMismatched += 1 }
         }
-        return Reading(rows: PDFStatement.removeInternalAdjustments(rows), verified: matched > 0 && mismatched == 0)
+        let cleaned = PDFStatement.removeInternalAdjustmentsWithTotal(rows)
+        return Reading(rows: cleaned.rows, verified: chunkMatched > 0 && chunkMismatched == 0, removedAdjustments: cleaned.removed)
     }
 }

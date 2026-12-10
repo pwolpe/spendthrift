@@ -21,9 +21,8 @@ enum QueryParser {
         var query = keywordParse(question, first: first, last: last)
         // Without the model: keywords for what is asked, and dates worked out in code.
         let range = timeRange(question.lowercased(), first: first, last: last)
-        query.from = max(range.0, first)
-        query.to = min(range.1, last)
-        if query.from > query.to { query.from = first; query.to = last }
+        query.from = range.0
+        query.to = range.1
         return query
     }
 
@@ -39,18 +38,20 @@ enum QueryParser {
             let n = Int(token) ?? words[String(token)] ?? 3
             return (now.adding(-(n - 1)), now)
         }
-        // Month names, e.g. "in October" or "from August to October".
+        // Month names, e.g. "in October" or "from November 2025 to February 2026".
         let names = (1...12).map { Month(year: 2000, month: $0).name.lowercased() }
         var found: [Month] = []
         let words = q.split { !$0.isLetter && !$0.isNumber }.map(String.init)
-        let year = words.compactMap { Int($0) }.first { (2000...2100).contains($0) }
-        for w in words {
+        let fallbackYear = words.compactMap { Int($0) }.first { (2000...2100).contains($0) }
+        for (i, w) in words.enumerated() {
             guard w.count >= 3, let m = names.firstIndex(where: { $0 == w || ($0.hasPrefix(w) && w.count == 3) }) else { continue }
-            let y = year ?? (m + 1 > now.month ? now.year - 1 : now.year)
+            let nextYear = i + 1 < words.count ? Int(words[i + 1]).flatMap({ (2000...2100).contains($0) ? $0 : nil }) : nil
+            let prevYear = i > 0 ? Int(words[i - 1]).flatMap({ (2000...2100).contains($0) ? $0 : nil }) : nil
+            let y = nextYear ?? prevYear ?? fallbackYear ?? (m + 1 > now.month ? now.year - 1 : now.year)
             found.append(Month(year: y, month: m + 1))
         }
         if let lo = found.min(), let hi = found.max() { return (lo, hi) }
-        if let year { return (Month(year: year, month: 1), Month(year: year, month: 12)) }
+        if let year = fallbackYear { return (Month(year: year, month: 1), Month(year: year, month: 12)) }
         return (first, last)
     }
 
@@ -68,8 +69,10 @@ enum QueryParser {
     static func keywordParse(_ question: String, first: Month, last: Month) -> SpendingQuery {
         let q = question.lowercased()
         var query = SpendingQuery(from: first, to: last)
-        query.category = Category.pickable.first { q.contains($0.rawValue.lowercased()) }
-            ?? categorySynonyms.first { q.range(of: "\\b" + $0.0, options: .regularExpression) != nil }?.1
+        query.category = Category.pickable.first {
+            let pat = "\\b" + NSRegularExpression.escapedPattern(for: $0.rawValue.lowercased()) + "\\b"
+            return q.range(of: pat, options: .regularExpression) != nil
+        } ?? categorySynonyms.first { q.range(of: "\\b" + $0.0, options: .regularExpression) != nil }?.1
         let now = Month(date: .now)
         if q.contains("last month") { query.from = now.adding(-1); query.to = now.adding(-1) }
         else if q.contains("this month") { query.from = now; query.to = now }
@@ -104,6 +107,8 @@ struct Answer: Identifiable, Hashable {
     var understood: String?
     /// A change the person asked for, waiting for a yes.
     var action: ChatAction?
+    /// Two natural follow-up questions the person might want to ask next.
+    var followups: [String] = []
     /// The headline with every payee in it made a link, and where each row and bar leads: worked
     /// out once, when the answer is built (`prepared()`), not each time the bubble is drawn.
     private(set) var linkedHeadline: AttributedString?
@@ -129,7 +134,7 @@ enum AnswerEngine {
     @MainActor
     static func answer(_ question: String, query q: SpendingQuery, store: BudgetStore) -> Answer {
         let range = q.from == q.to ? q.from.title : "\(q.from.shortName) \(q.from.year == q.to.year ? "" : String(q.from.year) + " ")– \(q.to.title)"
-        let wantsIncome = q.category == .income
+        let wantsIncome = q.category == .income || q.category == .investmentIncome
         let matches = store.transactions.filter { t in
             guard t.month >= q.from, t.month <= q.to else { return false }
             if let c = q.category { guard t.category == c else { return false } }
@@ -153,7 +158,36 @@ enum AnswerEngine {
         func tidy(_ a: Answer) -> Answer {
             let h = a.headline.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
                 .replacingOccurrences(of: " .", with: ".").replacingOccurrences(of: " ,", with: ",")
-            return Answer(question: a.question, query: a.query, headline: h, rows: a.rows)
+            var out = Answer(question: a.question, query: a.query, headline: h, rows: a.rows)
+            out.followups = offlineFollowups(for: q, rows: a.rows)
+            return out
+        }
+
+        func offlineFollowups(for q: SpendingQuery, rows: [(label: String, detail: String, value: String, category: Category?)]) -> [String] {
+            var ideas: [String] = []
+            if let cat = q.category {
+                if q.metric != .monthlyAverage { ideas.append("Average monthly \(cat.displayName.lowercased()) spending") }
+                if q.metric != .topPlaces { ideas.append("Top \(cat.displayName.lowercased()) payees") }
+            } else if let place = q.place {
+                ideas.append("How many times did I pay \(place.capitalized)?")
+                ideas.append("Average monthly spending at \(place.capitalized)")
+            } else {
+                switch q.metric {
+                case .subscriptions:
+                    ideas.append("Top categories this year")
+                    ideas.append("Top payees this year")
+                case .topCategories:
+                    if let top = rows.first?.label { ideas.append("Top \(top.lowercased()) payees") }
+                    ideas.append("What are my subscriptions?")
+                case .topPlaces:
+                    if let top = rows.first?.label { ideas.append("Show all charges at \(top)") }
+                    ideas.append("Top categories this year")
+                default:
+                    ideas.append("Top categories in this period")
+                    ideas.append("Top payees in this period")
+                }
+            }
+            return Array(ideas.filter { $0.count <= 58 }.prefix(2))
         }
 
         func compose() -> Answer {
@@ -265,7 +299,9 @@ struct AskView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         if answers.isEmpty, pending == nil { intro }
                         ForEach(answers) { answer in
-                            AnswerBubble(answer: answer).id(answer.id)
+                            AnswerBubble(answer: answer,
+                                         onFollowup: answer.id == answers.last?.id && !thinking ? { next in question = next; ask() } : nil)
+                                .id(answer.id)
                                 // The slip feeds out from the top, whole: readable at once, no waiting on lines.
                                 .transition(.asymmetric(insertion: .scale(scale: 1, anchor: .top).combined(with: .move(edge: .top)).combined(with: .opacity),
                                                         removal: .opacity))
@@ -368,7 +404,12 @@ struct AskView: View {
             .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline) }
             .animation(.easeOut(duration: 0.25), value: examples)
             // New questions when what the app has found has changed (and once a week regardless).
-            .task(id: store.revision) { await store.refreshAskIdeas() }
+            // Wait until the first frame has settled and warmCardFacts has run off-thread.
+            .task(id: store.revision) {
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled else { return }
+                await store.refreshAskIdeas()
+            }
         }
     }
 
@@ -563,9 +604,13 @@ struct ActionButtons: View {
 
 struct AnswerBubble: View {
     let answer: Answer
+    var onFollowup: ((String) -> Void)? = nil
 
     /// An answer made anywhere else than the question box is prepared here, once.
-    init(answer: Answer) { self.answer = answer.linkedHeadline == nil ? answer.prepared() : answer }
+    init(answer: Answer, onFollowup: ((String) -> Void)? = nil) {
+        self.answer = answer.linkedHeadline == nil ? answer.prepared() : answer
+        self.onFollowup = onFollowup
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -621,6 +666,25 @@ struct AnswerBubble: View {
                     ReceiptRule()
                     interpretation
                 }
+            }
+            if let onFollowup, !answer.followups.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(answer.followups, id: \.self) { next in
+                        Button { onFollowup(next) } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.turn.down.right").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent)
+                                Text(next).font(.callout).multilineTextAlignment(.leading)
+                            }
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(Theme.sheet, in: .rect(cornerRadius: 10, style: .continuous))
+                            .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.hairline) }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 2)
+                .transition(.opacity)
             }
         }
     }

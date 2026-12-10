@@ -34,15 +34,20 @@ extension BudgetStore {
             list[index].start = min(list[index].start, given.start)
             list[index].end = max(list[index].end, given.end)
         }
+        // Check dismissed AFTER renames too so dismissing a renamed trip actually removes it.
+        list.removeAll { dismissed.contains($0.fingerprint) }
         // What the person moved by hand wins over what the model worked out.
         let choices = library.storyChoices ?? [:]
-        guard !choices.isEmpty else { return list }
-        let moved = Set(choices.keys.compactMap { UUID(uuidString: $0) })
-        for i in list.indices { list[i].entryIDs.removeAll { moved.contains($0) } }
-        for (key, choice) in choices {
-            guard let id = UUID(uuidString: key), let index = Self.resolve(choice, in: list) else { continue }
-            list[index].entryIDs.append(id)
+        if !choices.isEmpty {
+            let moved = Set(choices.keys.compactMap { UUID(uuidString: $0) })
+            for i in list.indices { list[i].entryIDs.removeAll { moved.contains($0) } }
+            for (key, choice) in choices {
+                guard let id = UUID(uuidString: key), let index = Self.resolve(choice, in: list) else { continue }
+                list[index].entryIDs.append(id)
+            }
         }
+        // Drop stories whose charges were all removed or moved to a kept-apart account (no $0 zombies).
+        list.removeAll { story in !story.entryIDs.contains { containsTransaction($0) } }
         return list
     }
 
@@ -72,11 +77,15 @@ extension BudgetStore {
     func renameStory(_ story: Story, to name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != story.name else { return }
+        let oldFP = story.fingerprint
+        var renamed = story; renamed.name = trimmed
+        let newFP = renamed.fingerprint
         var names = library.storyNames ?? []
         // One name per stretch of days: a new name for the same trip replaces the old one.
         names.removeAll { $0.kind == story.kind && $0.start <= story.end && $0.end >= story.start }
         names.append(StoryName(name: trimmed, kind: story.kind, start: story.start, end: story.end))
         library.storyNames = names
+        TripPictures.shared.renamed(from: oldFP, to: newFP)
         withAnimation(.snappy) { changed() }
         showToast("Renamed to “\(trimmed)”. The name will stay.", symbol: "pencil.line")
     }

@@ -108,19 +108,37 @@ struct StatementsDueCard: View {
     var body: some View {
         let due = store.statementsDue
         let waiting = due.filter(\.isWaiting)
+        let ready = waiting.filter { $0.state == .ready }
+        let inDownloads = waiting.filter { $0.state == .inDownloads }
+        let readyCount = ready.reduce(0) { $0 + $1.missing.count }
+        let downloadCount = inDownloads.reduce(0) { $0 + $1.missing.count }
         let upcoming = due.filter { $0.state == .notYet }
         let quiet = due.filter { $0.state == .quiet }
         if !due.isEmpty {
+            let headline: String = {
+                if readyCount > 0 { return readyCount == 1 ? "One statement to download" : "\(readyCount) statements to download" }
+                if downloadCount > 0 { return downloadCount == 1 ? "One statement waiting in Downloads" : "\(downloadCount) statements waiting in Downloads" }
+                if upcoming.isEmpty, !quiet.isEmpty { return "No recent statements on file" }
+                return "You're caught up"
+            }()
+            let subtitle: String = {
+                if !waiting.isEmpty {
+                    return "Each bank posts a statement a couple of days after it closes. Anything you save to Downloads is noticed here."
+                }
+                if let next = upcoming.first {
+                    return "Next: \(next.account), ready about \(next.readyOn.shortDay)."
+                }
+                if !quiet.isEmpty {
+                    return "None of these accounts have a recent statement, so none are being tracked for monthly check-in."
+                }
+                return "Every account's newest statement is here."
+            }()
             Card(padding: 16) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .firstTextBaseline) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(waiting.isEmpty ? "You're caught up" : waiting.count == 1 ? "One statement to download" : "\(waiting.count) statements to download")
-                                .font(.headline)
-                            Text(waiting.isEmpty
-                                 ? upcoming.first.map { "Next: \($0.account), ready about \($0.readyOn.shortDay)." } ?? "Every account's newest statement is here."
-                                 : "Each bank posts a statement a couple of days after it closes. Anything you save to Downloads is noticed here.")
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(headline).font(.headline)
+                            Text(subtitle).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if !waiting.isEmpty {
@@ -129,7 +147,7 @@ struct StatementsDueCard: View {
                     }
                     ForEach(waiting) { d in
                         DueRow(due: d)
-                        if d.id != waiting.last?.id || !upcoming.isEmpty { Divider() }
+                        if d.id != waiting.last?.id || !upcoming.isEmpty || !quiet.isEmpty { Divider() }
                     }
                     if !upcoming.isEmpty {
                         DisclosureGroup(isExpanded: $showsLater) {
@@ -142,6 +160,9 @@ struct StatementsDueCard: View {
                             Text(upcoming.count == 1 ? "1 more, not ready yet" : "\(upcoming.count) more, not ready yet")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
+                    } else if !quiet.isEmpty {
+                        Text("No statement in a while, so not asked for: " + quiet.map(\.account).joined(separator: ", ") + ".")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -155,11 +176,17 @@ struct StatementsDueBanner: View {
 
     var body: some View {
         let waiting = store.statementsDue.filter(\.isWaiting)
+        let readyCount = waiting.filter { $0.state == .ready }.reduce(0) { $0 + $1.missing.count }
+        let downloadCount = waiting.filter { $0.state == .inDownloads }.reduce(0) { $0 + $1.missing.count }
+        let title: String = {
+            if readyCount > 0 { return readyCount == 1 ? "A statement is ready to download" : "\(readyCount) statements are ready to download" }
+            return downloadCount == 1 ? "A statement is waiting in Downloads" : "\(downloadCount) statements are waiting in Downloads"
+        }()
         Button { store.showsCheckIn = true } label: {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.down.doc.fill").font(.title3).foregroundStyle(Theme.accent)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(waiting.count == 1 ? "A statement is ready to download" : "\(waiting.count) statements are ready to download")
+                    Text(title)
                         .font(.callout.weight(.semibold))
                     Text(waiting.prefix(3).map(\.account).joined(separator: ", ") + (waiting.count > 3 ? ", and \(waiting.count - 3) more." : "."))
                         .font(.callout).foregroundStyle(.secondary).lineLimit(1)

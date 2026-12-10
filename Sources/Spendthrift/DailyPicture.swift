@@ -20,7 +20,7 @@ final class DailyPicture {
     @ObservationIgnored lazy var cartoon: NSImage? = Bundle.main.url(forResource: "tony-cartoon", withExtension: "png").flatMap(NSImage.init(contentsOf:))
     /// The portrait used wherever Tony's face appears small: drawn from his photo in the same
     /// style as the app's default pictures, so the sidebar, the icon and the banner are one person.
-    private let portrait: NSImage? = {
+    @ObservationIgnored private lazy var portrait: NSImage? = {
         if let url = Bundle.main.url(forResource: "tony-avatar", withExtension: "png") { return NSImage(contentsOf: url) }
         let dev = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Resources/tony-avatar.png")
@@ -51,6 +51,7 @@ final class DailyPicture {
 
     /// Coming back to the app is another chance to prepare the next picture, if this launch hasn't yet.
     func retryIfNeeded() {
+        if preparedOn != todayKey { preparedThisLaunch = false }
         guard !preparedThisLaunch, !isGenerating, !lastHighlights.isEmpty else { return }
         let highlights = lastHighlights, trips = lastTrips, memories = lastMemories
         Task { await prepareNext(highlights: highlights, trips: trips, memories: memories) }
@@ -69,6 +70,12 @@ final class DailyPicture {
         var tripPlace: String? = nil
         /// The charge itself, so the picture can lead back to it.
         var entry: UUID? = nil
+        /// How many times the person has been here (1 = first visit, >=15 = beloved regular).
+        var visitCount: Int = 1
+        /// Non-nil when this is an "on this day N years ago" flashback.
+        var yearsAgo: Int? = nil
+        /// The actual item ordered, when an Amazon order history explains this charge.
+        var orderItem: String? = nil
     }
 
     // MARK: The pictures
@@ -139,6 +146,12 @@ final class DailyPicture {
         return list.map { Picture(file: "starter:\($0.id).jpg", caption: $0.caption, seen: true, who: $0.who) }
     }()
 
+    /// True while a user-initiated redraw is underway (shown as a quiet spinner on the banner).
+    private(set) var isRedrawing = false
+    /// Incremented whenever the viewable gallery changes so gallery stepper buttons refresh.
+    private(set) var galleryVersion = 0
+    @ObservationIgnored private let gallerySaveQueue = DispatchQueue(label: "Spendthrift.DailyPicture.gallerySave", qos: .utility)
+
     private var galleryFile: URL { folder.appendingPathComponent("gallery.json") }
     @ObservationIgnored private var galleryCache: [Picture]?
     private var gallery: [Picture] {
@@ -150,7 +163,93 @@ final class DailyPicture {
         }
         set {
             galleryCache = newValue
-            if let data = try? JSONEncoder().encode(newValue) { try? data.write(to: galleryFile, options: .atomic) }
+            galleryVersion += 1
+            let file = galleryFile
+            gallerySaveQueue.async {
+                if let data = try? JSONEncoder().encode(newValue) { try? data.write(to: file, options: .atomic) }
+            }
+        }
+    }
+
+    /// Every viewable picture on file, oldest first (starters, then receipt-verified custom drawings).
+    var viewablePool: [Picture] {
+        let _ = galleryVersion
+        return Self.starters + gallery.filter { $0.receipt == true }
+    }
+
+    var currentGalleryIndex: Int? {
+        guard let file = current?.file else { return nil }
+        return viewablePool.firstIndex { $0.file == file }
+    }
+
+    var canStepBack: Bool { (currentGalleryIndex ?? 0) > 0 }
+    var canStepForward: Bool {
+        guard let idx = currentGalleryIndex else { return false }
+        return idx + 1 < viewablePool.count
+    }
+
+    /// Flips through Tony & Paul's past daydreams instantly, completely offline.
+    func stepGallery(by delta: Int) {
+        let pool = viewablePool
+        guard let idx = currentGalleryIndex else { return }
+        var target = idx + delta
+        while pool.indices.contains(target) {
+            if show(pool[target], animated: true) { return }
+            target += delta >= 0 ? 1 : -1
+        }
+    }
+
+    /// User-triggered: draws a brand new daydream right away and fades it onto the banner.
+    func drawAnotherNow() {
+        guard CloudAI.isEnabled, !isGenerating, !isRedrawing, !lastHighlights.isEmpty, Self.photo != nil else { return }
+        Task {
+            isGenerating = true
+            isRedrawing = true
+            defer { isGenerating = false; isRedrawing = false }
+            let saved = gallery
+            let lately = Set(saved.suffix(6).compactMap(\.merchant))
+            let recent = Array(lastHighlights.prefix(15))
+            var pick = recent.filter { !lately.contains($0.merchant) && $0.merchant != current?.merchant }.randomElement()
+                ?? recent.filter { $0.merchant != current?.merchant }.randomElement()
+                ?? recent.randomElement()!
+            let latelyTrips = Set(saved.suffix(4).compactMap(\.trip))
+            let freshTrips = lastTrips.filter { !lately.contains($0.merchant) && !($0.trip.map(latelyTrips.contains) ?? false) }
+            if pick.trip == nil, let memory = freshTrips.randomElement(), Int.random(in: 0..<3) == 0 { pick = memory }
+            guard let picture = await draw(pick) else { return }
+            var updated = gallery
+            if let index = updated.firstIndex(where: { $0.file == picture.file }) {
+                updated[index].seen = true
+                gallery = updated
+            }
+            _ = show(picture, animated: true)
+            UserDefaults.standard.set("\(todayKey)|\(picture.file)", forKey: "pictureOfTheDay")
+        }
+    }
+
+    /// User-triggered: redraws the current purchase in a fresh art style and cast.
+    func redrawCurrentInNewStyle() {
+        guard CloudAI.isEnabled, !isGenerating, !isRedrawing, let cur = current, let merchant = cur.merchant, Self.photo != nil else {
+            drawAnotherNow()
+            return
+        }
+        let matched = (lastHighlights + lastTrips + lastMemories).first {
+            (cur.entry != nil && $0.entry?.uuidString == cur.entry) || $0.merchant == merchant
+        }
+        let pick = matched ?? Highlight(merchant: merchant, category: .other, amount: cur.amount ?? 25,
+                                        date: cur.date.flatMap { DateParsing.parse($0, format: "yyyy-MM-dd") },
+                                        trip: cur.trip, entry: cur.entry.flatMap(UUID.init(uuidString:)))
+        Task {
+            isGenerating = true
+            isRedrawing = true
+            defer { isGenerating = false; isRedrawing = false }
+            guard let picture = await draw(pick, avoidingStyle: cur.style) else { return }
+            var updated = gallery
+            if let index = updated.firstIndex(where: { $0.file == picture.file }) {
+                updated[index].seen = true
+                gallery = updated
+            }
+            _ = show(picture, animated: true)
+            UserDefaults.standard.set("\(todayKey)|\(picture.file)", forKey: "pictureOfTheDay")
         }
     }
 
@@ -252,8 +351,18 @@ final class DailyPicture {
         if await draw(pick) == nil { preparedThisLaunch = false }
     }
 
+    private static func season(for date: Date?) -> String? {
+        guard let date else { return nil }
+        switch Calendar.current.component(.month, from: date) {
+        case 12, 1, 2: return "winter"
+        case 3, 4, 5: return "spring"
+        case 6, 7, 8: return "summer"
+        default: return "autumn"
+        }
+    }
+
     /// Draws one picture about one real purchase and files it with the others. Nil if nothing usable came back.
-    private func draw(_ pick: Highlight) async -> Picture? {
+    private func draw(_ pick: Highlight, avoidingStyle: String? = nil) async -> Picture? {
         guard let photo = Self.photo else { return nil }
         // Who stars this time: Tony, Paul, or the two of them, a third of the time each. Whoever has
         // appeared least in the recent pictures goes next, and never the same as last time.
@@ -273,15 +382,18 @@ final class DailyPicture {
         async let chosen = CloudImage.bestModel()
         let names = cast.map(\.name)
         async let planned = CloudImage.scene(merchant: pick.merchant, category: pick.category.displayName, amount: pick.amount, cast: names,
-                                             trip: pick.trip, tripPlace: pick.tripPlace)
+                                             trip: pick.trip, tripPlace: pick.tripPlace,
+                                             visitCount: pick.visitCount, yearsAgo: pick.yearsAgo,
+                                             orderItem: pick.orderItem, season: Self.season(for: pick.date))
         let model = await chosen
         guard let scene = await planned else {
             if ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil { print("DEBUG PICTURE no scene came back for \(pick.merchant)") }
             return nil
         }
-        // A style none of the last several pictures used.
-        let usedLately = Set(gallery.suffix(7).compactMap(\.style))
-        let style = CloudImage.styles.filter { !usedLately.contains($0.id) }.randomElement() ?? CloudImage.styles.randomElement()!
+        // A style none of the last several pictures used, tuned to trips vs everyday purchases.
+        var usedLately = Set(gallery.suffix(7).compactMap(\.style))
+        if let avoidingStyle { usedLately.insert(avoidingStyle) }
+        let style = CloudImage.style(forTrip: pick.trip != nil, excluding: usedLately)
         // The receipt in his hand is the point of the picture: the real place, what it sells, the real total.
         let receipt = CloudImage.Receipt(merchant: pick.merchant, what: scene.what, total: Money.format(pick.amount))
         var drawn: Data?, used = model, bestMarks = Int.min
@@ -337,11 +449,32 @@ struct BannerCard: View {
                             .id(ObjectIdentifier(image))
                             .transition(.opacity)
                     }
+                    if daily.isRedrawing {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Drawing a new daydream…").font(.callout.weight(.medium))
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .transition(.opacity)
+                    }
                 }
                 .clipShape(.rect(cornerRadius: 18, style: .continuous))
                 .overlay { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline) }
                 .shadow(color: .black.opacity(0.10), radius: 16, y: 6)
                 .onTapGesture { if daily.source != nil { open() } }
+                .contextMenu {
+                    if CloudAI.isEnabled {
+                        if daily.current?.merchant != nil {
+                            Button("Redraw in a New Style", systemImage: "paintbrush") { daily.redrawCurrentInNewStyle() }
+                                .disabled(daily.isGenerating)
+                        }
+                        Button("Draw Another Daydream", systemImage: "sparkles") { daily.drawAnotherNow() }
+                            .disabled(daily.isGenerating)
+                        Divider()
+                    }
+                    Button("Share Picture…", systemImage: "square.and.arrow.up") { PictureSharing.share(daily) }
+                }
 
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -368,10 +501,31 @@ struct BannerCard: View {
                     }
                 }
                 Spacer(minLength: 0)
-                Button { PictureSharing.share(daily) } label: { Image(systemName: "square.and.arrow.up") }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .help("Send today's picture to someone")
+                HStack(spacing: 6) {
+                    if daily.viewablePool.count > 1 {
+                        Button { daily.stepGallery(by: -1) } label: { Image(systemName: "chevron.left") }
+                            .disabled(!daily.canStepBack)
+                            .help("Earlier picture")
+                            .accessibilityLabel("Earlier picture")
+                        Button { daily.stepGallery(by: 1) } label: { Image(systemName: "chevron.right") }
+                            .disabled(!daily.canStepForward)
+                            .help("Later picture")
+                            .accessibilityLabel("Later picture")
+                    }
+                    if CloudAI.isEnabled {
+                        Button { daily.drawAnotherNow() } label: {
+                            if daily.isRedrawing { ProgressView().controlSize(.small) } else { Image(systemName: "paintbrush") }
+                        }
+                        .disabled(daily.isGenerating)
+                        .help("Draw another daydream")
+                        .accessibilityLabel("Draw another daydream")
+                    }
+                    Button { PictureSharing.share(daily) } label: { Image(systemName: "square.and.arrow.up") }
+                        .help("Send today's picture to someone")
+                        .accessibilityLabel("Share picture")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
             }
             .padding(.horizontal, 6)
         }
@@ -487,13 +641,26 @@ final class TripPictures {
         kept = (try? Data(contentsOf: index)).flatMap { try? JSONDecoder().decode([String: Kept].self, from: $0) } ?? [:]
     }
 
+    /// Keeps an already-drawn trip picture attached when the person renames the trip.
+    func renamed(from oldFingerprint: String, to newFingerprint: String) {
+        guard oldFingerprint != newFingerprint, let info = kept.removeValue(forKey: oldFingerprint) else { return }
+        kept[newFingerprint] = info
+        if let img = images.removeValue(forKey: oldFingerprint) { images[newFingerprint] = img }
+        if let err = failed.removeValue(forKey: oldFingerprint) { failed[newFingerprint] = err }
+        if let data = try? JSONEncoder().encode(kept) { try? data.write(to: index, options: .atomic) }
+    }
+
     func picture(for story: Story) -> (image: NSImage, info: Kept)? {
         let key = story.fingerprint
         guard let info = kept[key] else { return nil }
         if let image = images[key] { return (image, info) }
         let file = folder.appendingPathComponent(info.file)
         if ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil {
-            guard let image = NSImage(contentsOf: file) else { return nil }
+            guard let image = NSImage(contentsOf: file) else {
+                kept.removeValue(forKey: key)
+                if let data = try? JSONEncoder().encode(kept) { try? data.write(to: index, options: .atomic) }
+                return nil
+            }
             images[key] = image
             return (image, info)
         }
@@ -503,7 +670,13 @@ final class TripPictures {
             let loaded = NSImage(contentsOf: file)
             await MainActor.run {
                 self.loadingImages.remove(key)
-                if let loaded { self.images[key] = loaded }
+                if let loaded {
+                    self.images[key] = loaded
+                } else {
+                    // Missing or unreadable PNG: clear stale index entry so the trip can redraw instead of looping.
+                    self.kept.removeValue(forKey: key)
+                    if let data = try? JSONEncoder().encode(self.kept) { try? data.write(to: self.index, options: .atomic) }
+                }
             }
         }
         return nil
@@ -515,6 +688,19 @@ final class TripPictures {
     /// (a drawing stopped halfway used to count as a failure, and the picture never came).
     func begin(_ story: Story, store: BudgetStore, again: Bool = false) {
         if again { failed[story.fingerprint] = nil }
+        Task { await ensure(story, store: store) }
+    }
+
+    /// Replaces this trip's picture with a brand new drawing in a fresh style.
+    func redraw(_ story: Story, store: BudgetStore) {
+        let key = story.fingerprint
+        guard CloudAI.isEnabled, !drawing.contains(key) else { return }
+        if let old = kept.removeValue(forKey: key) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(old.file))
+        }
+        images.removeValue(forKey: key)
+        failed.removeValue(forKey: key)
+        if let data = try? JSONEncoder().encode(kept) { try? data.write(to: index, options: .atomic) }
         Task { await ensure(story, store: store) }
     }
 
@@ -542,7 +728,7 @@ final class TripPictures {
                                              cast: castNames, trip: story.name, tripPlace: story.place)
         let model = await chosen
         guard let scene = await planned else { failed[key] = "the scene could not be thought up"; return }
-        let style = CloudImage.styles.randomElement()!
+        let style = CloudImage.style(forTrip: true, excluding: [])
         let receipt = CloudImage.Receipt(merchant: pick.merchant, what: scene.what, total: Money.format(pick.amount))
         var best: Data?, bestImage: NSImage?, bestMarks = Int.min
         for _ in 0..<2 {
@@ -581,6 +767,11 @@ struct TripPictureCard: View {
                         .clipShape(.rect(cornerRadius: 16, style: .continuous))
                         .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline) }
                         .shadow(color: .black.opacity(0.10), radius: 14, y: 5)
+                        .contextMenu {
+                            if CloudAI.isEnabled {
+                                Button("Redraw in a New Style", systemImage: "paintbrush") { pictures.redraw(story, store: .shared) }
+                            }
+                        }
                     Text(info.caption).font(.system(size: 19, weight: .bold, design: .serif)).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
                         Image(systemName: "receipt")
@@ -613,5 +804,90 @@ struct TripPictureCard: View {
             }
         }
         .task(id: story.fingerprint) { pictures.begin(story, store: .shared) }
+    }
+}
+
+// MARK: - Month-in-Review Premiere Posters
+
+/// A bespoke premiere poster for each finished month's recap, starring Tony & Paul celebrating
+/// that month's highlights. Drawn once on demand and kept on disk; offline falls back to the daily picture.
+@MainActor @Observable
+final class MonthPictures {
+    static let shared = MonthPictures()
+
+    struct Kept: Codable, Hashable {
+        var file: String
+        var caption: String
+    }
+
+    private(set) var kept: [String: Kept] = [:]
+    private(set) var images: [String: NSImage] = [:]
+    private(set) var drawing: Set<String> = []
+    @ObservationIgnored private var loading: Set<String> = []
+    @ObservationIgnored private var failed: Set<String> = []
+
+    private let folder: URL = {
+        let dir = BudgetPaths().root.appendingPathComponent("Pictures/Months", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+    private var index: URL { folder.appendingPathComponent("months.json") }
+
+    private init() {
+        kept = (try? Data(contentsOf: index)).flatMap { try? JSONDecoder().decode([String: Kept].self, from: $0) } ?? [:]
+    }
+
+    func picture(for month: Month) -> (image: NSImage, info: Kept)? {
+        let key = month.key
+        guard let info = kept[key] else { return nil }
+        if let image = images[key] { return (image, info) }
+        guard !loading.contains(key) else { return nil }
+        loading.insert(key)
+        let file = folder.appendingPathComponent(info.file)
+        Task.detached(priority: .userInitiated) {
+            let loaded = NSImage(contentsOf: file)
+            await MainActor.run {
+                self.loading.remove(key)
+                if let loaded {
+                    self.images[key] = loaded
+                } else {
+                    self.kept.removeValue(forKey: key)
+                    if let data = try? JSONEncoder().encode(self.kept) { try? data.write(to: self.index, options: .atomic) }
+                }
+            }
+        }
+        return nil
+    }
+
+    func ensure(month: Month, store: BudgetStore) async {
+        let key = month.key
+        guard CloudAI.isEnabled, kept[key] == nil, !drawing.contains(key), !failed.contains(key), let tony = DailyPicture.photo else { return }
+        let spending = store.spending(in: month)
+        guard spending.count >= 5 else { return }
+        drawing.insert(key)
+        defer { drawing.remove(key) }
+        let total = Money.format(store.totalSpent(in: month), cents: false)
+        let topCat = store.categoryTotals(in: month).first?.category.displayName ?? "Everyday spending"
+        let topPlace = store.topMerchants(in: month, limit: 1).first?.name ?? topCat
+        let trip = store.stories.first { $0.start <= "\(month.key)-31" && $0.end >= "\(month.key)-01" }?.name
+        var cast: [(name: String, photo: Data)] = [("Tony", tony)]
+        if let paul = DailyPicture.paulPhoto { cast.append(("Paul", paul)) }
+        let castNames = cast.map(\.name)
+        async let chosen = CloudImage.bestModel()
+        async let planned = CloudImage.monthPosterScene(month: month.title, totalSpent: total, topCategory: topCat,
+                                                        topMerchant: topPlace, trip: trip, cast: castNames)
+        let model = await chosen
+        guard let scene = await planned else { failed.insert(key); return }
+        let style = CloudImage.style(forTrip: trip != nil, excluding: [])
+        let receipt = CloudImage.Receipt(merchant: month.title, what: scene.what, total: total)
+        guard let data = await CloudImage.draw(scene: scene.scene, cast: cast, model: model, style: style.look, receipt: receipt),
+              let image = NSImage(data: data) else { failed.insert(key); return }
+        let file = "month-\(key)-\(Int(Date.now.timeIntervalSince1970)).png"
+        guard (try? data.write(to: folder.appendingPathComponent(file), options: .atomic)) != nil else { failed.insert(key); return }
+        images[key] = image
+        withAnimation(.easeInOut(duration: 0.4)) {
+            kept[key] = Kept(file: file, caption: scene.caption)
+        }
+        if let encoded = try? JSONEncoder().encode(kept) { try? encoded.write(to: index, options: .atomic) }
     }
 }

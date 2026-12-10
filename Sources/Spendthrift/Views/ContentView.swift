@@ -106,11 +106,13 @@ struct ContentView: View {
                 if !store.accounts.isEmpty {
                     HStack(spacing: 0) {
                         Divider()
-                        // Built once the first page is up (or at once if it is open): it is out of sight until asked for.
-                        if store.showsAsk || Boot.shared.drawn {
+                        // Always wait for the first frame to paint before mounting AskView so its startup work never delays launch.
+                        if Boot.shared.drawn {
                             AskView()
                                 .frame(width: 380)
                                 .background(Theme.paper)
+                        } else {
+                            Theme.paper.frame(width: 380)
                         }
                     }
                     .frame(width: store.showsAsk ? 381 : 0, alignment: .leading)
@@ -236,7 +238,8 @@ struct SidebarView: View {
                     SidebarRow(item: .cards, title: "Cards", symbol: "creditcard.fill", current: current)
                 }
                 // Below what is asked about every day: it has something new only after a journey.
-                SidebarRow(item: .stories, title: "Trips & Events", symbol: "airplane.departure", current: current, count: store.stories.count, quiet: true)
+                SidebarRow(item: .stories, title: "Trips & Events", symbol: "airplane.departure", current: current,
+                           count: Boot.shared.drawn ? store.stories.count : (store.library.stories?.count ?? 0), quiet: true)
                 // Only there once an order history has been added: a closer look, never a requirement.
                 if !store.orderRows.isEmpty || store.selection == .orders {
                     SidebarRow(item: .orders, title: "Amazon", symbol: "shippingbox.fill", current: current)
@@ -250,9 +253,9 @@ struct SidebarView: View {
             Section("The Record") {
                 SidebarRow(item: .transactions, title: "Transactions", symbol: "list.bullet.rectangle.portrait.fill", current: current)
                 // Statements ready to download ask for attention; otherwise the count is only how many are kept.
-                let ready = store.statementsReadyCount
+                let ready = Boot.shared.drawn ? store.statementsReadyCount : 0
                 SidebarRow(item: .statements, title: "Statements", symbol: "doc.text.magnifyingglass", current: current,
-                           count: ready > 0 ? ready : store.sourceFiles.count, quiet: ready == 0)
+                           count: ready > 0 ? ready : (store.library.sources?.count ?? 0), quiet: ready == 0)
             }
             Section("Fine-Tune") {
                 // Only there when there is something to look at.

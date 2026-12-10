@@ -25,9 +25,14 @@ enum CloudColumnMapper {
         let dateValues = table.values(date)
         let suggested = (o["date_format"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let validSuggested: String? = suggested.flatMap { fmt in
-            guard !fmt.isEmpty, !fmt.contains("YYYY"), !fmt.contains("DD"),
-                  dateValues.prefix(20).contains(where: { !$0.isEmpty && DateParsing.parse($0, format: fmt) != nil }) else { return nil }
-            return fmt
+            guard !fmt.isEmpty, !fmt.contains("YYYY"), !fmt.contains("DD") else { return nil }
+            let nonEmpty = dateValues.filter { !$0.isEmpty }.prefix(50)
+            guard !nonEmpty.isEmpty else { return nil }
+            let ok = nonEmpty.filter { s in
+                guard let d = DateParsing.parse(s, format: fmt) else { return false }
+                return (1990...2100).contains(Calendar.current.component(.year, from: d))
+            }.count
+            return ok * 10 >= nonEmpty.count * 9 ? fmt : nil
         }
         guard let format = validSuggested ?? DateParsing.guessFormat(for: dateValues) else { return nil }
         let amount = column("amount"), debit = column("debit"), credit = column("credit")
@@ -75,8 +80,6 @@ enum CloudWriter {
         var from = (o["from"] as? String).flatMap(Month.init(key:)) ?? first
         var to = (o["to"] as? String).flatMap(Month.init(key:)) ?? last
         if from > to { swap(&from, &to) }
-        from = max(from, first); to = min(to, last)
-        if from > to { from = first; to = last }
         return SpendingQuery(metric: metric, category: place == nil ? category : nil, place: place, from: from, to: to)
     }
 }

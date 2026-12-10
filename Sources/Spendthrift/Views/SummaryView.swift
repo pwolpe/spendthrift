@@ -62,6 +62,11 @@ struct FlowHero: View {
         data.income > 0.5 && (data.fromInvestments > 0.5 || data.loanInterest > 0.5)
     }
 
+    /// Always allow switching back to `Pay Only` if the user is currently in `+ Investments`.
+    private var showBasisSwitcher: Bool {
+        hasBasisChoice || store.overviewIncomeBasis != .payOnly
+    }
+
     var body: some View {
         @Bindable var store = store
         let basis = effectiveBasis
@@ -70,14 +75,18 @@ struct FlowHero: View {
         let income = isPayOnly ? data.income : data.totalIncome
         let verdict = Self.verdict(for: data, basis: basis, includeTaxes: includeTaxes)
 
+        let taxRefund = max(0, -(isPayOnly ? (includeTaxes ? data.taxes : 0) : data.taxes))
+        let taxPaid = max(0, isPayOnly ? (includeTaxes ? data.taxes : 0) : data.taxes)
         let inParts: [Part] = isPayOnly
             ? [
                 Part(name: "Earned pay", shortName: "Pay", amount: data.income, color: Category.income.color),
+                Part(name: "Tax refund", shortName: "Tax refund", amount: taxRefund, color: Category.taxes.color),
             ].filter { $0.amount > 0.5 }
             : [
                 Part(name: "Earned pay", shortName: "Pay", amount: data.income, color: Category.income.color),
                 Part(name: "Unnamed deposits", shortName: "Deposits", amount: data.unsortedIn, color: Self.unsortedColor),
                 Part(name: "Investments", shortName: "Investments", amount: data.fromInvestments, color: Self.investmentInColor),
+                Part(name: "Tax refund", shortName: "Tax refund", amount: taxRefund, color: Category.taxes.color),
             ].filter { $0.amount > 0.5 }
 
         // Keep living expenses first on the left of Bar 2 so they line up directly beneath Earned Pay on Bar 1.
@@ -93,20 +102,23 @@ struct FlowHero: View {
                      onTap: { store.go(to: .stories) }),
             ]
             : [
-                Part(name: "Lived on", shortName: "Lived on", amount: data.spending, color: Theme.spent,
+                Part(name: "Lived on", shortName: "Lived on", amount: max(0, data.spending), color: Theme.spent,
                      onTap: { store.stepInto(.spending) }),
             ]
 
         let extraOutParts: [Part] = isPayOnly
             ? [
-                Part(name: "Income taxes", shortName: "Taxes", amount: includeTaxes ? data.taxes : 0, color: Category.taxes.color),
+                Part(name: "Income taxes", shortName: "Taxes", amount: taxPaid, color: Category.taxes.color),
             ]
             : [
-                Part(name: "Income taxes", shortName: "Taxes", amount: data.taxes, color: Category.taxes.color),
-                Part(name: "Loan interest", shortName: "Interest", amount: data.loanInterest, color: Category.investmentLoan.color),
+                Part(name: "Income taxes", shortName: "Taxes", amount: taxPaid, color: Category.taxes.color),
+                Part(name: "Loan interest", shortName: "Interest", amount: max(0, data.loanInterest), color: Category.investmentLoan.color),
             ]
         let outParts = (livingParts + extraOutParts).filter { $0.amount > 0.5 }
 
+        // Bar totals stay non-negative and match their segments: a net tax refund adds to Bar 1 instead of creating a negative Bar 2.
+        let barIncome = income + taxRefund
+        let barUsed = max(0, (isPayOnly ? (data.spending + taxPaid) : (data.spending + taxPaid + max(0, data.loanInterest))))
         let used = isPayOnly ? (data.spending + (includeTaxes ? data.taxes : 0)) : data.consumed
         let gap = income - used
         let left = max(0, gap)
@@ -149,7 +161,7 @@ struct FlowHero: View {
                         }
                     }
                     Spacer(minLength: 8)
-                    if hasBasisChoice {
+                    if showBasisSwitcher {
                         Picker("Income", selection: $store.overviewIncomeBasis) {
                             ForEach(BudgetStore.IncomeBasis.allCases) { Text($0.rawValue).tag($0) }
                         }
@@ -205,14 +217,14 @@ struct FlowHero: View {
                 .contentShape(Rectangle())
                 .onTapGesture { action?() }
 
-                if used > 0.5 || income > 0.5 {
+                if barUsed > 0.5 || barIncome > 0.5 {
                     pairedBars(
-                        inLabel: isPayOnly ? "EARNED PAY" : "CAME IN",
-                        outLabel: isPayOnly ? (includeTaxes && data.taxes > 0.5 ? "SPENT + TAX" : "SPENDING") : "WENT OUT",
+                        inLabel: isPayOnly ? (taxRefund > 0.5 ? "PAY + REFUND" : "EARNED PAY") : "CAME IN",
+                        outLabel: isPayOnly ? (includeTaxes && taxPaid > 0.5 ? "SPENT + TAX" : "SPENDING") : "WENT OUT",
                         inParts: inParts,
                         outParts: outParts,
-                        income: income,
-                        used: used,
+                        income: barIncome,
+                        used: barUsed,
                         left: left,
                         leftLabel: isPayOnly ? "Kept from pay" : "Left to keep",
                         primaryGuide: primaryGuide,
@@ -222,8 +234,8 @@ struct FlowHero: View {
                     legendRows(
                         inParts: inParts,
                         outParts: outParts,
-                        income: income,
-                        used: used,
+                        income: barIncome,
+                        used: barUsed,
                         left: left,
                         over: over,
                         isPayOnly: isPayOnly
@@ -419,8 +431,8 @@ struct FlowHero: View {
             // Center column: both bars locked to one shared GeometryReader scale, with drop-down guide(s).
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
-                let inWidth = width * CGFloat(income / scale)
-                let outWidth = width * CGFloat(used / scale)
+                let inWidth = max(0, width * CGFloat(income / scale))
+                let outWidth = max(0, width * CGFloat(used / scale))
                 let inWidths = Self.segmentWidths(for: inParts, totalWidth: inWidth, gap: 2)
                 let outWidths = Self.segmentWidths(for: outParts, totalWidth: outWidth, gap: 2)
                 let outBarY: CGFloat = hasTopBar ? (barHeight + barGap) : 0
@@ -796,7 +808,7 @@ struct FlowHero: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                if hasBasisChoice {
+                if showBasisSwitcher {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) { store.overviewIncomeBasis = .payOnly }
                     } label: {

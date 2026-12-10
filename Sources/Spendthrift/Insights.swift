@@ -124,8 +124,9 @@ enum InsightEngine {
                                target: .charges([t.id], title: "Bigger than usual: \(t.merchant)")))
         }
 
-        // Category trends vs. the previous 3 months
-        let previous = (1...3).map { month.adding(-$0) }.filter { $0 >= firstDataMonth }
+        // Category trends vs. the previous 3 months that actually have data (gaps don't deflate the average).
+        let present = Set(spending.map(\.month))
+        let previous = (1...3).map { month.adding(-$0) }.filter { $0 >= firstDataMonth && present.contains($0) }
         if previous.count >= 2 {
             let current = Dictionary(grouping: thisMonth, by: \.category).mapValues { $0.reduce(0) { $0 + $1.amount } }
             let pastTotals = Dictionary(grouping: spending.filter { previous.contains($0.month) }, by: \.category)
@@ -220,9 +221,12 @@ enum AwardEngine {
             }
         }
 
-        // Most improved: biggest drop vs the previous months' average.
-        let previous = (1...3).map { month.adding(-$0) }.filter { $0 >= firstDataMonth }
-        if previous.count >= 2 {
+        // Most improved: biggest drop vs the previous months' average (only once the month is complete).
+        let present = Set(spending.map(\.month))
+        let latestDataDay = all.map(\.date).max() ?? .now
+        let monthIsComplete = month < Month(date: latestDataDay)
+        let previous = (1...3).map { month.adding(-$0) }.filter { $0 >= firstDataMonth && present.contains($0) }
+        if monthIsComplete, previous.count >= 2 {
             let current = Dictionary(grouping: thisMonth, by: \.category).mapValues { $0.reduce(0.0) { $0 + $1.amount } }
             let past = Dictionary(grouping: spending.filter { previous.contains($0.month) }, by: \.category)
                 .mapValues { $0.reduce(0.0) { $0 + $1.amount } / Double(previous.count) }
@@ -247,7 +251,7 @@ enum AwardEngine {
             awards.append(Award(title: "Longest running", winner: sub.merchant, value: "\(months) months running",
                                 category: sub.category, symbol: "medal.fill"))
         }
-        let payees = Set(thisMonth.map(\.merchant))
+        let payees = Set(spending.map(\.merchant))
         return awards.map { award in var a = award; a.isPayee = payees.contains(award.winner) && award.category?.displayName != award.winner; return a }
     }
 }
@@ -270,15 +274,17 @@ enum RecapWriter {
         for a in awards.prefix(5) { facts.append("\(a.title): \(a.winner) (\(a.value))") }
         if !insights.isEmpty { facts.append("Notable: " + insights.prefix(3).map(\.title).joined(separator: "; ")) }
 
-        // Every number in the text must be one we supplied.
+        // Every currency/number figure in the text must be one we supplied.
         func numbersAreReal(_ text: String) -> Bool {
-            let digits = CharacterSet(charactersIn: "0123456789,").inverted
-            let commas = CharacterSet(charactersIn: ",")
-            func tokens(_ s: String) -> [String] {
-                s.components(separatedBy: digits).map { $0.trimmingCharacters(in: commas) }.filter { $0.count >= 2 }
+            guard !text.isEmpty else { return false }
+            let allowedMoney = Set(ChatAnalyst.dollarAmounts(in: facts.joined(separator: " ")))
+            guard ChatAnalyst.dollarAmounts(in: text).allSatisfy(allowedMoney.contains) else { return false }
+            let re = try! NSRegularExpression(pattern: #"(?:[-−]?\d[\d,]*(?:\.\d+)?)"#)
+            func numbers(_ s: String) -> [String] {
+                re.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { Range($0.range, in: s).map { String(s[$0]) } }
             }
-            let allowed = Set(tokens(facts.joined(separator: " ")))
-            return !text.isEmpty && tokens(text).allSatisfy(allowed.contains)
+            let allowed = Set(numbers(facts.joined(separator: " ")))
+            return numbers(text).allSatisfy(allowed.contains)
         }
         let voice = """
             You are the voice of Spendthrift, a personal spending app with the manner of a dry, fond bookkeeper who is quietly amused by where the money goes. Speak to the person as \"you\"; never name them or guess their job.

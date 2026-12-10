@@ -60,7 +60,9 @@ struct OverviewView: View {
                     // Shown at once when nothing has changed since it was last checked; checked properly
                     // (the figures worked out, the sentences compared) only after the page is up.
                     let _ = store.readsChecked
-                    let readKey = "overview-\(period.id)-\(store.overviewIncomeBasis.rawValue)-\(store.payOnlyIncludesTaxes ? 1 : 0)-\(period == .last12 && store.ttmIncludeCurrentMonth ? 1 : 0)"
+                    let effectiveBasis: BudgetStore.IncomeBasis = (store.overviewIncomeBasis == .payOnly && data.income <= 0.5 && data.fromInvestments > 0.5)
+                        ? .withInvestments : store.overviewIncomeBasis
+                    let readKey = "overview-\(period.id)-\(effectiveBasis.rawValue)-\(store.payOnlyIncludesTaxes ? 1 : 0)-\(period == .last12 && store.ttmIncludeCurrentMonth ? 1 : 0)"
                     FlowHero(data: data, written: store.glancedRead(readKey)) { store.stepInto(.flow) }
                         .task(id: "\(readKey)|\(store.revision)") {
                             try? await Task.sleep(for: .seconds(1))
@@ -118,7 +120,17 @@ struct OverviewView: View {
                 }
             }
             // Ways to save are about today's habits: they have no place on a year that is over.
-            if store.overviewAsOf == nil { AfterFirstFrame { SavingsStrip() } }
+            if store.overviewAsOf == nil {
+                AfterFirstFrame {
+                    let beside: Set<String> = store.overviewShowsYear ? {
+                        let curTag = data.period == .last12 && store.ttmIncludeCurrentMonth ? "|cur" : ""
+                        let stretch = store.cached("stretch|\(data.period.id)\(curTag)") { store.transactions(inMonths: data.months) }
+                        let called = data.period == .last12 ? "the last 12 months" : data.period.title
+                        return store.trimTop(stretch, stretch: called, month: nil)
+                    }() : []
+                    SavingsStrip(besides: beside)
+                }
+            }
             if !store.overviewShowsYear, let m = currentMonth, !DebugHooks.off("stories") { storiesThisMonth(m) }
         } else {
             EmptyState(title: "Nothing here yet", message: "Drop a statement into this window and it all gets added up.", art: "welcome")
@@ -187,14 +199,18 @@ struct OverviewView: View {
                     spendingNoteColor = diff <= 0 ? Theme.good : Theme.caution
                 }
             } else {
+                // Net categories across the entire stretch using the month index (never scanning the full library).
                 var totals: [Category: Double] = [:]
-                for m in window { for item in store.categoryTotals(in: m) { totals[item.category, default: 0] += item.total } }
-                categories = totals.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
+                for m in window {
+                    for t in store.spending(in: m) { totals[t.category, default: 0] += t.amount }
+                }
+                categories = totals.filter { $0.value > 0.005 }.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
                 if !window.isEmpty {
                     let perMonth = Money.format(data.spending / Double(window.count), cents: false)
                     if payOnly, data.income > 0.5 {
                         let gapPerMonth = data.payGap(includingTaxes: includeTaxes) / Double(window.count)
-                        spendingNote = "\(perMonth)/mo · \(Money.format(abs(gapPerMonth), cents: false)) \(gapPerMonth >= 0 ? "under" : "over") pay"
+                        let basisNote = includeTaxes && abs(data.taxes) > 0.5 ? " (with taxes)" : ""
+                        spendingNote = "\(perMonth)/mo · \(Money.format(abs(gapPerMonth), cents: false)) \(gapPerMonth >= 0 ? "under" : "over") pay\(basisNote)"
                         spendingNoteColor = gapPerMonth >= 0 ? Theme.good : Theme.caution
                     } else {
                         spendingNote = "About \(perMonth) a month"
@@ -473,7 +489,7 @@ struct OverviewView: View {
         case .since: Boot.shared.drawn && store.sinceLastLooked != nil
         case .review: !store.reviewItems.isEmpty && !store.isSuggesting
         case .tidy: !store.newTidyChanges.isEmpty
-        case .memory: OnThisDayLine.hasSomething
+        case .memory: Boot.shared.drawn && OnThisDayLine.hasSomething
         }
     }
 
@@ -624,7 +640,9 @@ private struct OverviewBreakdownCard: View {
                     // can briefly be handed while the row beside it is laying itself out.
                     .frame(width: 240, height: 240)
                     // A click on a slice opens that category's charges for the month, like its row below.
-                    .onTapGesture { if let hovered { store.showCharges(TransactionFilter(category: hovered, month: month)) } }
+                    .onTapGesture {
+                        if let hovered { openCategory(hovered) }
+                    }
                     .frame(maxWidth: .infinity)
                     .animation(.snappy, value: hovered)
                     // Swift Charts crashes when it animates a ring from one set of slices into another
@@ -636,12 +654,22 @@ private struct OverviewBreakdownCard: View {
                     VStack(spacing: 4) {
                         ForEach(totals, id: \.category) { item in
                             CategoryRow(category: item.category, total: item.total, fraction: item.total / max(sum, 1)) {
-                                store.showCharges(TransactionFilter(category: item.category, month: month))
+                                openCategory(item.category)
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func openCategory(_ category: Category) {
+        if category == .unsorted {
+            // Spending breakdown excludes unsorted deposits (`isUnsortedDeposit`), so drill down to spending charges only.
+            let ids = Set(store.spending(in: month).filter { $0.category == .unsorted }.map(\.id))
+            store.showCharges(TransactionFilter(ids: ids, title: "\(category.displayName) · \(month.title)"))
+        } else {
+            store.showCharges(TransactionFilter(category: category, month: month))
         }
     }
 

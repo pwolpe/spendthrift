@@ -31,7 +31,8 @@ extension BudgetStore {
     /// What arrived after `when` and before `until` (this sitting's beginning, unless said otherwise). Nil when nothing did.
     func arrived(since when: Date, until: Date? = nil) -> Since? {
         let until = until ?? Self.launchedAt
-        let sources = (library.sources ?? []).filter { $0.added > when && $0.added <= until }
+        let apartAccounts = Set(library.accounts.filter { $0.apart != nil }.map(\.id))
+        let sources = (library.sources ?? []).filter { $0.added > when && $0.added <= until && !($0.accountID.map(apartAccounts.contains) ?? false) }
         guard !sources.isEmpty else { return nil }
         let ids = Set(sources.map(\.id))
         let entryIDs = library.entries.filter { $0.sourceID.map(ids.contains) == true }.map(\.id)

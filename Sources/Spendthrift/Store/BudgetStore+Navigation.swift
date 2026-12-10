@@ -19,7 +19,10 @@ extension BudgetStore {
         var section: SidebarItem
         var detail: OverviewDetail?
         var route: [Route] = []
-        /// On the Amazon page: the one order on show, and the search. Back puts them back.
+        /// On the Amazon page: the stretch, filters, one order on show, and search. Back puts them all back.
+        var orderScope: OrderScope = .all
+        var orderWho: String?
+        var orderKind: String?
         var orderOnly: String?
         var orderSearch = ""
     }
@@ -27,7 +30,11 @@ extension BudgetStore {
     var location: Location {
         let onOrders = selection == .orders
         return Location(section: selection ?? .overview, detail: overviewDetail, route: route,
-                        orderOnly: onOrders ? orderOnly : nil, orderSearch: onOrders ? orderSearch : "")
+                        orderScope: onOrders ? orderScope : .all,
+                        orderWho: onOrders ? orderWho : nil,
+                        orderKind: onOrders ? orderKind : nil,
+                        orderOnly: onOrders ? orderOnly : nil,
+                        orderSearch: onOrders ? orderSearch : "")
     }
     var canGoBack: Bool { !history.isEmpty }
 
@@ -49,7 +56,15 @@ extension BudgetStore {
             selection = to.section
             overviewDetail = to.detail
             route = to.route
-            if to.section == .orders { orderOnly = to.orderOnly; orderSearch = to.orderSearch }
+            if to.section == .orders {
+                orderScope = to.orderScope
+                orderWho = to.orderWho
+                orderKind = to.orderKind
+                orderOnly = to.orderOnly
+                orderSearch = to.orderSearch
+            } else {
+                orderOnly = nil
+            }
         }
         isNavigating = false
     }
@@ -87,9 +102,32 @@ extension BudgetStore {
         if let name = place(key)?.name { showPlace(name) }
     }
 
-    /// The payee on screen has a new name: stay on its page.
-    func placeRenamed(to name: String) {
-        if case .place? = route.last { route[route.count - 1] = .place(name) }
+    /// The payee on screen has a new name: update the current route, Back history, and active filter so nothing points to the old name.
+    func placeRenamed(from oldName: String? = nil, to name: String) {
+        let old: String?
+        if let oldName {
+            old = oldName
+        } else if case .place(let current)? = route.last {
+            old = current
+        } else {
+            old = nil
+        }
+        func rewrite(_ r: Route) -> Route {
+            switch r {
+            case .place(let n) where old == nil || n == old: return .place(name)
+            case .charges(var f) where old != nil && f.merchant == old:
+                f.merchant = name
+                return .charges(f)
+            default: return r
+            }
+        }
+        if let old {
+            route = route.map(rewrite)
+            for i in history.indices { history[i].route = history[i].route.map(rewrite) }
+            if transactionFilter.merchant == old { transactionFilter.merchant = name }
+        } else if case .place? = route.last {
+            route[route.count - 1] = .place(name)
+        }
     }
 
     func showSpending(in month: Month) {
@@ -143,7 +181,7 @@ extension BudgetStore {
         switch route.last {
         case .place(let name)?: return "the page for one payee, \(name)"
         case .charges(let filter)?: return "a list of charges" + (filter.title.map { ": \($0)" } ?? "")
-        case .card(let id)?: return "the page for one credit card, \(cardTitle(id)): its yearly fees, the statement credits it has paid, and what was bought on it"
+        case .card(let id)?: return "the page for one credit card, \(Redactor.accountLabel(cardTitle(id))): its yearly fees, the statement credits it has paid, and what was bought on it"
         case nil: break
         }
         switch selection ?? .overview {

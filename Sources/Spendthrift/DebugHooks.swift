@@ -241,9 +241,13 @@ enum DebugHooks {
         }
         // SPENDTHRIFT_READ=1: print the figures given for the Overview's short version, and what was written from them.
         if env["SPENDTHRIFT_READ"] != nil, let period = ReportData.periods(for: store).first(where: { $0 == .last12 }) ?? ReportData.periods(for: store).first {
-            let given = store.overviewFacts(CashFlowData(store: store, period: period), period: period)
+            let data = CashFlowData(store: store, period: period)
+            let given = store.overviewFacts(data, period: period)
+            let effectiveBasis: BudgetStore.IncomeBasis = (store.overviewIncomeBasis == .payOnly && data.income <= 0.5 && data.fromInvestments > 0.5)
+                ? .withInvestments : store.overviewIncomeBasis
+            let readKey = "overview-\(period.id)-\(effectiveBasis.rawValue)-\(store.payOnlyIncludesTaxes ? 1 : 0)-\(period == .last12 && store.ttmIncludeCurrentMonth ? 1 : 0)"
             for fact in given.facts { print("READ FACT \(fact)") }
-            print("READ TEXT \(await store.read("overview-\(period.id)", basis: given.basis, facts: given.facts) ?? "(nothing written)")")
+            print("READ TEXT \(await store.read(readKey, basis: given.basis, facts: given.facts) ?? "(nothing written)")")
             store.saveNow()
             NSApp.terminate(nil); return
         }

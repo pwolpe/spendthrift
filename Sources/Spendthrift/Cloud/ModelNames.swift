@@ -18,5 +18,5 @@ enum Models {
     static let secondReader = "openai/gpt-6-luna"
 
     /// Draws the pictures.
-    static let image = "google/gemini-nano-banana-2.1"
+    static let image = "google/gemini-nano-banana-3"
 }

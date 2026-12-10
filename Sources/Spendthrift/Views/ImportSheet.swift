@@ -152,10 +152,17 @@ private struct ColumnPickers: View {
 
     private var columns: [Int] { Array(0..<table.columnCount) }
 
+    private var fallbackMapping: ColumnMapping {
+        let detectedDateCol = (0..<table.columnCount).first { DateParsing.guessFormat(for: table.values($0)) != nil } ?? 0
+        let detectedFormat = DateParsing.guessFormat(for: table.values(detectedDateCol)) ?? "MM/dd/yyyy"
+        let descCol = (0..<table.columnCount).first { $0 != detectedDateCol } ?? 0
+        let amtCol = (0..<table.columnCount).last(where: { $0 != detectedDateCol && $0 != descCol }) ?? (table.columnCount - 1)
+        return ColumnMapping(dateColumn: detectedDateCol, dateFormat: detectedFormat, descriptionColumn: descCol,
+                             amountColumn: amtCol, debitColumn: nil, creditColumn: nil, purchasesAreNegative: true)
+    }
+
     var body: some View {
-        let m = mapping ?? ColumnMapping(dateColumn: 0, dateFormat: "MM/dd/yyyy", descriptionColumn: min(1, table.columnCount - 1),
-                                         amountColumn: table.columnCount - 1, debitColumn: nil, creditColumn: nil,
-                                         purchasesAreNegative: true)
+        let m = mapping ?? fallbackMapping
         Form {
             Picker("Date", selection: Binding(get: { m.dateColumn }, set: { i in
                 var n = m; n.dateColumn = i
@@ -194,5 +201,8 @@ private struct ColumnPickers: View {
         }
         .formStyle(.grouped)
         .frame(maxHeight: 260)
+        .onAppear {
+            if mapping == nil { mapping = fallbackMapping }
+        }
     }
 }

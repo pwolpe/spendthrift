@@ -90,11 +90,11 @@ enum CloudAI {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 switch status {
                 case 200:
-                    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let choices = object["choices"] as? [[String: Any]],
+                    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CloudError.badReply }
+                    CloudSpend.note(job: job, model: (body["model"] as? String) ?? model, usage: object["usage"] as? [String: Any])
+                    guard let choices = object["choices"] as? [[String: Any]],
                           let message = choices.first?["message"] as? [String: Any],
                           let content = message["content"] as? String, !content.isEmpty else { throw CloudError.badReply }
-                    CloudSpend.note(job: job, model: (body["model"] as? String) ?? model, usage: object["usage"] as? [String: Any])
                     // Cut off for length: a partial answer is worse than none (half a JSON object).
                     if (choices.first?["finish_reason"] as? String) == "length" {
                         if ProcessInfo.processInfo.environment["SPENDTHRIFT_SNAPSHOT"] != nil { print("DEBUG CLOUD reply cut off at \(maxTokens) tokens") }
@@ -202,15 +202,31 @@ enum CloudKey {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return false }
         lock.lock(); defer { lock.unlock() }
-        do {
-            try data.write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-            try? FileManager.default.removeItem(at: dotFile)
-            cached = .some(trimmed)
+        let tmp = file.deletingLastPathComponent().appendingPathComponent(".ai-key-\(UUID().uuidString)")
+        // Create the temp file with 0o600 from birth (no 0o644 window) and atomically replace.
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return false }
+        let wrote: Bool = data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return false }
+            var remaining = buf.count
+            var ptr = base
+            while remaining > 0 {
+                let n = Darwin.write(fd, ptr, remaining)
+                if n <= 0 { return false }
+                remaining -= n
+                ptr = ptr.advanced(by: n)
+            }
             return true
-        } catch {
+        }
+        close(fd)
+        guard wrote else { try? FileManager.default.removeItem(at: tmp); return false }
+        guard rename(tmp.path, file.path) == 0 else {
+            try? FileManager.default.removeItem(at: tmp)
             return false
         }
+        try? FileManager.default.removeItem(at: dotFile)
+        cached = .some(trimmed)
+        return true
     }
 
     static func delete() {

@@ -134,6 +134,7 @@ enum OrderHabits {
 
     private static let spellOutFormatter: NumberFormatter = {
         let f = NumberFormatter()
+        f.locale = Locale(identifier: "en_US")
         f.numberStyle = .spellOut
         return f
     }()

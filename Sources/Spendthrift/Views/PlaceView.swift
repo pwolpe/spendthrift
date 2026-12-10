@@ -37,6 +37,7 @@ struct PlaceView: View {
                     PlaceHeader(name: name, all: all, first: first, flushNote: { noteDraft.flush(in: store) })
                     orderLink(all)
                     PlaceNoteField(name: name, draft: noteDraft)
+                    if all.count >= 3 { dossier(all) }
                     tiles(all)
                     facts(all)
                     trips(all)
@@ -52,6 +53,37 @@ struct PlaceView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationTitle(name)
+    }
+
+    /// A grounded two-sentence dossier for this payee, shown immediately offline and upgraded by AI when available.
+    @ViewBuilder private func dossier(_ all: [Transaction]) -> some View {
+        let payload: PayeeDossier.Payload = store.cached("place-dossier|\(name)|\(store.note(forPlace: name))") {
+            let asOf = store.transactions.last?.date ?? .now
+            let touched = store.stories(touching: all).map { (name: $0.story.name, total: $0.charges.reduce(0) { $0 + $1.amount }, during: $0.during) }
+            let rec = store.recurring().first { $0.merchant == name }
+            let cutoff = asOf.addingTimeInterval(-365 * 86_400)
+            let bought = all.filter { $0.amount > 0 }, recent = bought.filter { $0.date > cutoff }
+            let pool = recent.count >= 3 ? recent : bought
+            let poolTotal = pool.reduce(0) { $0 + $1.amount }
+            let paid: [(label: String, share: Double)] = (pool.count >= 3 && poolTotal > 0)
+                ? Dictionary(grouping: pool, by: \.accountID)
+                    .map { (label: store.accountLabel($0.key), share: $0.value.reduce(0) { $0 + $1.amount } / poolTotal) }
+                    .filter { $0.share >= 0.05 }
+                    .sorted { $0.share > $1.share }
+                : []
+            var itemCounts: [String: Int] = [:]
+            for t in all {
+                if let detail = store.orderDetail(for: t.id) {
+                    for item in detail.items { itemCounts[item.name, default: 0] += max(1, item.quantity) }
+                }
+            }
+            let topItems = itemCounts.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.prefix(4).map { ($0.key, $0.value) }
+            return PayeeDossier.build(name: name, charges: all, all: store.transactions, trips: touched,
+                                      recurring: rec, paidWith: paid, topItems: topItems,
+                                      note: store.note(forPlace: name), asOf: asOf)
+        }
+        BriefNote(cacheKey: "payee-\(name.lowercased())", basis: payload.basis, facts: payload.facts,
+                  fallback: payload.fallback, system: PayeeDossier.system, scrolls: scrolls)
     }
 
     /// For a shop whose order history is on file: how many of these charges have their items, and the way to them.
@@ -400,7 +432,8 @@ struct ChargesView: View {
     }
 
     var body: some View {
-        let all = store.transactions(matching: filter).sorted { $0.date > $1.date }
+        let primary = store.filteredTransactions(filter, search: "")
+        let all = (primary.isEmpty && filter.ids != nil ? store.setApart.filter { filter.ids!.contains($0.id) }.sorted { $0.date > $1.date } : primary.reversed())
         let total = all.reduce(0) { $0 + $1.amount }
         let places = Dictionary(grouping: all, by: \.merchant)
             .map { (name: $0.key, category: $0.value[0].category, count: $0.value.count, total: $0.value.reduce(0) { $0 + $1.amount }) }

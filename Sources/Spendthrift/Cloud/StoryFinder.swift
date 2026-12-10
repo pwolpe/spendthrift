@@ -75,7 +75,16 @@ enum StoryFinder {
                 group.addTask {
                     let numbered = year.sorted { $0.date < $1.date }
                     let listing = numbered.enumerated().map { i, l in
-                        "\(i + 1) | \(l.date) | \(String(Redactor.scrub(l.text).prefix(60))) | \(String(format: "%.2f", l.amount)) | \(l.category)"
+                        let scrubbed = Redactor.scrub(l.text)
+                        let shown: String
+                        if let noteRange = scrubbed.range(of: " [the person's note: ") {
+                            let desc = String(scrubbed[..<noteRange.lowerBound].prefix(60))
+                            let note = String(scrubbed[noteRange.lowerBound...].prefix(180))
+                            shown = desc + note
+                        } else {
+                            shown = String(scrubbed.prefix(60))
+                        }
+                        return "\(i + 1) | \(l.date) | \(shown) | \(String(format: "%.2f", l.amount)) | \(l.category)"
                     }.joined(separator: "\n")
                     let reply = await Timeout.run(600) {
                         try? await CloudAI.complete(job: "Finding trips", system: system, user: listing, json: true, maxTokens: 64_000, timeout: 590, effort: "medium")

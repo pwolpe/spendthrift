@@ -100,7 +100,15 @@ enum StatementReader {
             let digits = String(stem[r])
             let year = (1990...2099).contains(Int(digits) ?? 0)
             let before = stem[..<r.lowerBound].lowercased()
-            if !year || ["ending", "card", "acct", "account", "x", "xx", "•", "*", "#"].contains(where: { before.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "-_.:"))).hasSuffix($0) }) { return digits }
+            let trimmedBefore = before.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "-_.:")))
+            let hasMarker = ["ending", "card", "acct", "account", "x", "xx", "•", "*", "#"].contains { marker in
+                guard trimmedBefore.hasSuffix(marker) else { return false }
+                guard marker.allSatisfy(\.isLetter) else { return true }
+                // Require a word boundary before alphabetic markers so "Amex_2026" doesn't match "x".
+                let prefix = trimmedBefore.dropLast(marker.count)
+                return prefix.isEmpty || !(prefix.last?.isLetter ?? false)
+            }
+            if !year || hasMarker { return digits }
             search = r.upperBound..<stem.endIndex
         }
         // A whole account number in the name: its last four digits.

@@ -10,9 +10,10 @@ extension BudgetStore {
     /// within a few days), or when it equals the balance of a statement that closed shortly before.
     /// A stretch between two statements that a payment was plainly made for is a statement to find;
     /// a stretch nobody paid anything for is just a month the card wasn't used.
-    func reconcileCards(cardAccount: [UUID: String], cardDays: [String: Set<Int>], excluding apartAccounts: Set<UUID> = []) -> (covered: [UUID: Bool], cards: [String: CardCoverage]) {
+    nonisolated static func reconcileCards(in library: Library, cardAccount: [UUID: String], cardDays: [String: Set<Int>], excluding apartAccounts: Set<UUID> = [], dayOf: ((String) -> Int?)? = nil) -> (covered: [UUID: Bool], cards: [String: CardCoverage]) {
         var parsed: [String: Int] = [:]
         func day(_ s: String) -> Int? {
+            if let provided = dayOf?(s) { return provided }
             if let d = parsed[s] { return d }
             guard let date = DateParsing.parse(s, format: "yyyy-MM-dd") else { return nil }
             let d = Int(date.timeIntervalSinceReferenceDate / 86_400)
@@ -34,9 +35,14 @@ extension BudgetStore {
             let info = library.merchants[e.merchantKey]
             if let issuer = cardAccount[e.accountID] {
                 firstCharge[issuer] = min(firstCharge[issuer] ?? d, d)
-                let upper = e.description.uppercased()
-                let isPayment = e.amount < 0 && ["PAYMENT", "AUTOPAY", "PYMT", "AUTO-PMT"].contains(where: upper.contains)
-                if e.amount < 0 { credits[issuer, default: []].append(Credit(day: d, amount: -e.amount, account: e.accountID)) }
+                let isPayment: Bool
+                if e.amount < 0 {
+                    credits[issuer, default: []].append(Credit(day: d, amount: -e.amount, account: e.accountID))
+                    let upper = e.description.uppercased()
+                    isPayment = ["PAYMENT", "AUTOPAY", "PYMT", "AUTO-PMT"].contains(where: upper.contains)
+                } else {
+                    isPayment = false
+                }
                 if let source = e.sourceID {
                     var sums = bySource[source] ?? (0, 0)
                     if e.amount > 0 { sums.purchases += e.amount }
@@ -138,19 +144,23 @@ extension BudgetStore {
         // Payees are being compared for tidying: the sorter's verdicts would rewrite the names it is combining.
         // Wait for it to end, and run then (the tidy-up lets a waiting sort go).
         if isTidying { sortAfterTidy = true; return }
-        isSuggesting = true
-        defer {
-            isSuggesting = false
-            // Once everything has a category, look for the trips and events in it, and find logos.
-            Task { await findStoriesIfNeeded() }
-            Task { await findLogosIfNeeded() }
-            Task { await findDiscoveriesIfNeeded() }
-            Task { await tidyIfNeeded() }
-            Task { await learnFactsIfNeeded() }
-            announceNewFindings()
+        let hasWork = CloudAI.isEnabled && library.merchants.contains { key, info in
+            !info.confirmed && (([.ai, .bank, .generic].contains(info.source) || relearnKeys.contains(key)) && !cloudAttempted.contains(key)
+                                || (WebLookup.isOn && info.source == .cloudGuess && info.lookedUp != true))
         }
-        // The model decides everything the built-in list doesn't know.
-        if CloudAI.isEnabled { await sortWithCloud(); await lookUpGuesses() }
+        if hasWork {
+            isSuggesting = true
+            await sortWithCloud()
+            await lookUpGuesses()
+            isSuggesting = false
+        }
+        // Once everything has a category, look for trips, logos, discoveries, tidying, and insights in the background.
+        Task { await findStoriesIfNeeded() }
+        Task { await findLogosIfNeeded() }
+        Task { await findDiscoveriesIfNeeded() }
+        Task { await tidyIfNeeded() }
+        Task { await learnFactsIfNeeded() }
+        announceNewFindings()
     }
 
     /// The cloud model reviews every place that isn't the person's own choice or a business the app knows
@@ -185,11 +195,14 @@ extension BudgetStore {
 
     private func sortWithCloud() async {
         while true {
-            let used = Dictionary(grouping: library.entries, by: \.merchantKey)
+            let candidates = library.merchants.filter { key, info in
+                !info.confirmed && ([.ai, .bank, .generic].contains(info.source) || relearnKeys.contains(key)) && !cloudAttempted.contains(key)
+            }
+            guard !candidates.isEmpty else { relearnKeys.removeAll(); return }
+            let used = Dictionary(grouping: library.entries.filter { candidates[$0.merchantKey] != nil }, by: \.merchantKey)
             var waiting: [(item: CloudItem, weight: Double)] = []
-            for (key, info) in library.merchants {
-                guard !info.confirmed, [.ai, .bank, .generic].contains(info.source) || relearnKeys.contains(key), !cloudAttempted.contains(key),
-                      let entries = used[key], !entries.isEmpty else { continue }
+            for (key, info) in candidates {
+                guard let entries = used[key], !entries.isEmpty else { continue }
                 let total = entries.reduce(0) { $0 + $1.amount }
                 var item = CloudItem(key: key, description: info.sample, averageAmount: total / Double(entries.count),
                                      count: entries.count, bankCategory: entries.compactMap(\.bankCategory).first)
@@ -278,10 +291,12 @@ extension BudgetStore {
     /// The guesses that matter most by dollars are searched for on the web, once each.
     func lookUpGuesses() async {
         guard CloudAI.isEnabled, WebLookup.isOn, !isLookingUp else { return }
-        let used = Dictionary(grouping: library.entries, by: \.merchantKey)
+        let candidates = library.merchants.filter { $0.value.source == .cloudGuess && !$0.value.confirmed && $0.value.lookedUp != true && WebLookup.isSearchable($0.value.sample) }
+        guard !candidates.isEmpty else { return }
+        let used = Dictionary(grouping: library.entries.filter { candidates[$0.merchantKey] != nil }, by: \.merchantKey)
         var waiting: [(item: CloudItem, weight: Double)] = []
-        for (key, info) in library.merchants where info.source == .cloudGuess && !info.confirmed && info.lookedUp != true {
-            guard let entries = used[key], !entries.isEmpty, WebLookup.isSearchable(info.sample) else { continue }
+        for (key, info) in candidates {
+            guard let entries = used[key], !entries.isEmpty else { continue }
             let total = entries.reduce(0) { $0 + $1.amount }
             var item = CloudItem(key: key, description: info.sample, averageAmount: total / Double(entries.count),
                                  count: entries.count, bankCategory: nil)
@@ -315,16 +330,17 @@ extension BudgetStore {
     /// Libraries from before wires were told apart hold every international wire as one payee.
     /// Once, each wire is given to its own recipient. A recipient that is new starts with the old
     /// payee's category as a guess and goes to Double-Check to be named.
-    func splitWiresByRecipient() {
-        guard library.adopted?.contains("wires") != true else { return }
+    @discardableResult
+    func splitWiresByRecipient() -> Bool {
+        guard library.adopted?.contains("wires") != true else { return false }
         library.adopted = (library.adopted ?? []).union(["wires"])
         // Which recipients each old payee turns into.
         var becomes: [String: Set<String>] = [:]
-        for entry in library.entries where !entry.merchantKey.hasPrefix("known:") {
+        for entry in library.entries where !entry.merchantKey.hasPrefix("known:") && !entry.merchantKey.hasPrefix("own:") {
             guard let recipient = KeywordExtractor.wireRecipient(entry.description), "WIRE " + recipient != entry.merchantKey else { continue }
             becomes[entry.merchantKey, default: []].insert("WIRE " + recipient)
         }
-        guard !becomes.isEmpty else { return }
+        guard !becomes.isEmpty else { return false }
         for i in library.entries.indices {
             let entry = library.entries[i]
             guard let targets = becomes[entry.merchantKey], let recipient = KeywordExtractor.wireRecipient(entry.description) else { continue }
@@ -347,6 +363,7 @@ extension BudgetStore {
         for old in becomes.keys where !stillUsed.contains(old) { library.merchants[old] = nil }
         pruneUnusedPlaces()
         library.save(paths: paths)
+        return true
     }
 
     // MARK: - A category added after a library was sorted

@@ -130,3 +130,83 @@ enum RecurringEngine {
         return found.sorted { $0.yearly != $1.yearly ? $0.yearly > $1.yearly : $0.merchant < $1.merchant }
     }
 }
+
+/// A grounded two-sentence audit of repeating bills & subscriptions: combined annual creep,
+/// overlapping services in the same category, forgotten subscriptions, and recently cancelled savings.
+enum RecurringBrief {
+    struct Payload: Hashable {
+        let basis: String
+        let facts: [String]
+        let fallback: String
+    }
+
+    static let system = """
+        You are the voice of Spendthrift, a personal money app. You are given exact facts about a household's \
+        repeating bills and subscriptions. Write a sharp, warm two-sentence audit (at most 45 words): point out \
+        what is creeping up in price, any cluster of overlapping subscriptions in the same category, or long-running \
+        ones worth a second look. Name specific payees from the facts so the person can click them.
+        Use ONLY the figures given. Copy every dollar amount verbatim; never round, add, subtract or invent numbers. \
+        Speak to the person as "you". Plain English, dry and warm. No lists, no headings, no exclamation marks.
+        """
+
+    static func build(active: [RecurringEngine.Recurring], ended: [RecurringEngine.Recurring], asOfLabel: String?) -> Payload {
+        let money = { (v: Double) in Money.format(v, cents: false) }
+        let total = active.reduce(0) { $0 + $1.yearly }
+        let creeping = active.filter { $0.creep > 0 }.sorted { $0.extraPerYear > $1.extraPerYear }
+        let creepTotal = creeping.reduce(0) { $0 + $1.extraPerYear }
+        let forgotten = active.filter(\.isForgotten).sorted { $0.yearly > $1.yearly }
+        let endedTotal = ended.reduce(0) { $0 + $1.yearly }
+
+        // Overlapping categories (2+ active bills in Subscriptions, Entertainment, or Health & Fitness).
+        let overlapCats: Set<Category> = [.subscriptions, .entertainment, .health]
+        let clusters = Dictionary(grouping: active.filter { overlapCats.contains($0.category) }, by: \.category)
+            .filter { $0.value.count >= 2 }
+            .map { (category: $0.key, items: $0.value.sorted { $0.yearly > $1.yearly }, total: $0.value.reduce(0) { $0 + $1.yearly }) }
+            .sorted { $0.total > $1.total }
+
+        var facts: [String] = [
+            (asOfLabel.map { "As of \($0): " } ?? "")
+                + "\(active.count) active repeating charges totaling \(money(total)) a year (\(money(total / 12)) a month)."
+        ]
+        if let biggest = active.first {
+            facts.append("Largest repeating bill: \(biggest.merchant) at \(money(biggest.yearly)) a year (\(Money.format(biggest.amount)) \(biggest.cadence.every)).")
+        }
+        if !creeping.isEmpty {
+            let top = creeping.prefix(3).map { "\($0.merchant) (+\(money($0.extraPerYear))/yr)" }.joined(separator: ", ")
+            facts.append("Price creep: \(creeping.count) \(creeping.count == 1 ? "bill rose" : "bills rose"), adding \(money(creepTotal)) a year: \(top).")
+        }
+        for cluster in clusters.prefix(2) {
+            let names = cluster.items.prefix(4).map(\.merchant).joined(separator: ", ")
+            facts.append("\(cluster.category.displayName) cluster: \(cluster.items.count) active (\(money(cluster.total)) a year): \(names).")
+        }
+        if !forgotten.isEmpty {
+            let names = forgotten.prefix(3).map { "\($0.merchant) (\(money($0.yearly))/yr)" }.joined(separator: ", ")
+            facts.append("Long-running subscriptions worth a look: \(names).")
+        }
+        if !ended.isEmpty {
+            let topEnded = ended.sorted { $0.yearly > $1.yearly }.prefix(2).map(\.merchant).joined(separator: ", ")
+            facts.append("Ended in the last 18 months: \(ended.count) (\(money(endedTotal)) a year no longer charging, including \(topEnded)).")
+        }
+
+        // Deterministic offline fallback
+        var parts: [String] = []
+        if !creeping.isEmpty {
+            let names = creeping.prefix(2).map(\.merchant).joined(separator: " and ")
+            parts.append("\(creeping.count) \(creeping.count == 1 ? "bill has" : "bills have") crept up in price, adding \(money(creepTotal)) a year, led by \(names).")
+        } else if let biggest = active.first {
+            parts.append("\(active.count) repeating bills add up to \(money(total)) a year, led by \(biggest.merchant) at \(money(biggest.yearly)).")
+        }
+        if let cluster = clusters.first {
+            let names = cluster.items.prefix(3).map(\.merchant).joined(separator: ", ")
+            parts.append("You have \(cluster.items.count) active \(cluster.category.displayName.lowercased()) charges totaling \(money(cluster.total)) a year (\(names)).")
+        } else if !forgotten.isEmpty {
+            let names = forgotten.prefix(2).map(\.merchant).joined(separator: " and ")
+            parts.append("Long-running charges like \(names) may be worth a quick check.")
+        } else if !ended.isEmpty {
+            parts.append("\(ended.count) \(ended.count == 1 ? "bill" : "bills") worth \(money(endedTotal)) a year stopped charging in the last 18 months.")
+        }
+
+        let basis = BudgetStore.basis(of: facts + ["recurring-brief:v1"])
+        return Payload(basis: basis, facts: facts, fallback: parts.joined(separator: " "))
+    }
+}

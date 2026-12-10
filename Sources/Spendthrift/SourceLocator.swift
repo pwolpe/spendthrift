@@ -129,24 +129,46 @@ enum SourceLocator {
     }
 
     nonisolated static func locate(_ target: Target, in image: CGImage) -> PictureHit? {
+        let flat = flattenAlpha(image)
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
-        guard (try? VNImageRequestHandler(cgImage: image).perform([request])) != nil,
+        guard (try? VNImageRequestHandler(cgImage: flat).perform([request])) != nil,
               let amountRE = try? NSRegularExpression(pattern: target.amountPattern) else { return nil }
         let seen = (request.results ?? []).compactMap { o in o.topCandidates(1).first.map { (o.boundingBox, $0) } }
+        let fixOCR = { (s: String) in
+            s.replacingOccurrences(of: #"(\d)\s*\.\s*(\d\d)\b"#, with: "$1.$2", options: .regularExpression)
+             .replacingOccurrences(of: #"(\d),(\d\d)\b"#, with: "$1.$2", options: .regularExpression)
+        }
         var best: PictureHit?
         for (box, candidate) in seen {
             let text = candidate.string
-            guard let match = amountRE.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-                  let range = Range(match.range, in: text) else { continue }
-            let exact = (try? candidate.boundingBox(for: range))?.boundingBox ?? box
+            let exact: CGRect
+            if let match = amountRE.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let range = Range(match.range, in: text) {
+                exact = (try? candidate.boundingBox(for: range))?.boundingBox ?? box
+            } else {
+                let normalized = fixOCR(text)
+                guard amountRE.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) != nil else { continue }
+                exact = box
+            }
             let row = seen.filter { abs($0.0.midY - box.midY) <= max(box.height, $0.0.height) * 0.6 }.map(\.1.string).joined(separator: " ")
             let near = seen.filter { $0.0.midY > box.midY && $0.0.midY - box.midY < box.height * 4 }.map(\.1.string).joined(separator: " ")
             let score = target.score(row: row, near: near)
             if best == nil || score > best!.score { best = PictureHit(box: exact, score: score) }
         }
         return best
+    }
+
+    /// Transparent screenshots render dark-on-dark in Vision unless flattened onto white first.
+    nonisolated private static func flattenAlpha(_ image: CGImage) -> CGImage {
+        guard image.alphaInfo != .none && image.alphaInfo != .noneSkipLast && image.alphaInfo != .noneSkipFirst,
+              let ctx = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return image }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return ctx.makeImage() ?? image
     }
 
     // MARK: Tables (CSV, Excel, Quicken)

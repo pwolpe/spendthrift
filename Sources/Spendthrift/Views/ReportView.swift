@@ -125,14 +125,16 @@ struct ReportData {
 
         // Categories, with a per-month series for the sparkline.
         let byCategory = Dictionary(grouping: spending, by: \.category)
-        let total = max(spent, 1)
-        var lines: [CategoryLine] = []
-        for (category, list) in byCategory {
+        let positiveSums = byCategory.compactMap { (category, list) -> (Category, [Transaction], Double)? in
             let sum = list.reduce(0) { $0 + $1.amount }
-            guard sum > 0.005 else { continue }
+            return sum > 0.005 ? (category, list, sum) : nil
+        }
+        let positiveTotal = max(positiveSums.reduce(0) { $0 + $1.2 }, 1)
+        var lines: [CategoryLine] = []
+        for (category, list, sum) in positiveSums {
             let perMonth = Dictionary(grouping: list, by: \.month)
             let series = monthList.map { m in max(0, (perMonth[m] ?? []).reduce(0) { $0 + $1.amount }) }
-            lines.append(CategoryLine(category: category, total: sum, share: sum / total, monthly: series))
+            lines.append(CategoryLine(category: category, total: sum, share: sum / positiveTotal, monthly: series))
         }
         lines.sort { $0.total > $1.total }
         categories = lines
@@ -217,7 +219,8 @@ struct ReportContent: View {
                 MonthlyChartCard(data: data)
                 if interactive {
                     let months = Set(data.months)
-                    let stretch = store.cached("stretch|\(data.period.id)") { store.transactions.filter { months.contains($0.month) } }
+                    let curTag = data.period == .last12 && store.ttmIncludeCurrentMonth ? "|cur" : ""
+                    let stretch = store.cached("stretch|\(data.period.id)\(curTag)") { store.transactions.filter { months.contains($0.month) } }
                     let called = data.period == .last12 ? "the last 12 months" : data.period.title
                     TrimCard(transactions: stretch, stretch: called)
                     SavingsCard(besides: store.trimTop(stretch, stretch: called, month: nil))
@@ -240,11 +243,17 @@ struct ReportContent: View {
     private func open(_ category: Category) {
         if category == .unsorted { store.go(to: .review); return }
         if data.months.count == 1, let month = data.months.first {
-            store.go(to: .transactions) { store.transactionFilter = TransactionFilter(category: category, month: month) }
+            store.go(to: .transactions) {
+                store.transactionSearch = ""
+                store.transactionFilter = TransactionFilter(category: category, month: month)
+            }
         } else {
             let months = Set(data.months)
             let ids = Set(store.transactions.filter { $0.category == category && months.contains($0.month) }.map(\.id))
-            store.go(to: .transactions) { store.transactionFilter = TransactionFilter(ids: ids, title: "\(category.displayName) · \(data.period.title)") }
+            store.go(to: .transactions) {
+                store.transactionSearch = ""
+                store.transactionFilter = TransactionFilter(ids: ids, title: "\(category.displayName) · \(data.period.title)")
+            }
         }
     }
 
@@ -479,7 +488,7 @@ private struct ShareBar: View {
         HStack(spacing: 8) {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.07))
-                Capsule().fill(color.gradient).frame(width: max(3, 60 * share))
+                Capsule().fill(color.gradient).frame(width: min(60, max(3, 60 * max(0, share))))
             }
             .frame(width: 60, height: 6)
             Text(share.formatted(.percent.precision(.fractionLength(0))))

@@ -60,8 +60,9 @@ enum PDFStatement {
         // Card statements print an account summary ("Purchases +$346.81, Payments/Credits -$1,818.04")
         // rather than section totals: that's just as good a check.
         // (The summary may only read correctly in one of the two text orders, so try both.)
-        let summaryMatches = { (candidate: [CanonicalRow]) in
-            matchesAccountSummary(text, rows: candidate) || (positionalText.map { matchesAccountSummary($0, rows: candidate) } ?? false)
+        let summaryMatches = { (candidate: [CanonicalRow], removedAdjustments: Double) in
+            matchesAccountSummary(text, rows: candidate, removedAdjustments: removedAdjustments)
+                || (positionalText.map { matchesAccountSummary($0, rows: candidate, removedAdjustments: removedAdjustments) } ?? false)
         }
         let stored = parseLines(text, closing: closing)
         var best = stored
@@ -69,11 +70,12 @@ enum PDFStatement {
             let positional = parseLines(positionalText, closing: closing)
             // The stored order can lose a heading ("PURCHASE") and file every charge as a credit; the
             // statement's own summary says which of the two readings is right.
-            let storedTies = summaryMatches(stored.rows), positionalTies = summaryMatches(positional.rows)
+            let storedTies = summaryMatches(stored.rows, stored.removedAdjustments)
+            let positionalTies = summaryMatches(positional.rows, positional.removedAdjustments)
             if positionalTies != storedTies {
                 if positionalTies { best = positional }
             } else if !storedTies, let printed = [parseLines(positionalText, closing: closing, signsAsPrinted: true),
-                                                  parseLines(text, closing: closing, signsAsPrinted: true)].first(where: { summaryMatches($0.rows) }) {
+                                                  parseLines(text, closing: closing, signsAsPrinted: true)].first(where: { summaryMatches($0.rows, $0.removedAdjustments) }) {
                 // Neither ties, but taking every amount's sign as printed does: the headings were lost.
                 best = printed
             } else if positional.score > stored.score || (positional.score == stored.score && positional.rows.count > stored.rows.count) {
@@ -82,7 +84,7 @@ enum PDFStatement {
         }
         var rows = best.rows
         var cloudCheck: StatementCheck?
-        if best.matched == 0, best.mismatched.isEmpty, summaryMatches(rows) { best.matched = 1 }
+        if best.matched == 0, best.mismatched.isEmpty, summaryMatches(rows, best.removedAdjustments) { best.matched = 1 }
         // Unless our own reading already adds up to the statement's printed totals, let the powerful
         // model read it too (when this Mac has a key). It copes with layouts and scans the patterns
         // don't, and two independent readings that agree are as good as a printed total.
@@ -95,7 +97,7 @@ enum PDFStatement {
            let cloud = await CloudStatementReader.read(text: positionalText ?? text, closing: closing) {
             let total = { (list: [CanonicalRow]) in (list.reduce(0) { $0 + $1.amount } * 100).rounded() / 100 }
             let agree = cloud.rows.count == rows.count && total(cloud.rows) == total(rows)
-            if cloud.verified || agree || summaryMatches(cloud.rows) {
+            if cloud.verified || agree || summaryMatches(cloud.rows, cloud.removedAdjustments) {
                 if !agree { rows = cloud.rows }
                 cloudCheck = .verified
             } else if rows.isEmpty || !best.mismatched.isEmpty || positionalText == nil || cloud.rows.count >= rows.count {
@@ -112,7 +114,7 @@ enum PDFStatement {
                 let differ = CloudStatementReader.differences(rows, second.rows)
                 if differ.isEmpty {
                     cloudCheck = .verified
-                } else if summaryMatches(second.rows) {
+                } else if summaryMatches(second.rows, second.removedAdjustments) {
                     // They disagree, and the statement's own summary settles it in the second reading's favour.
                     rows = second.rows
                     cloudCheck = .verified
@@ -177,7 +179,7 @@ enum PDFStatement {
 
     /// Do the rows add up to the card's printed account summary? Money out must equal purchases plus
     /// cash advances, balance transfers, fees and interest; money in must equal payments and credits.
-    static func matchesAccountSummary(_ text: String, rows: [CanonicalRow]) -> Bool {
+    static func matchesAccountSummary(_ text: String, rows: [CanonicalRow], removedAdjustments: Double = 0) -> Bool {
         // Every amount printed after a label, anywhere on a line. A statement can print several
         // summaries (Amex: Pay In Full, Pay Over Time, Account Total); any one that fits will do.
         // Every amount on the rest of the line counts: Amex prints three columns ("Total New Charges
@@ -216,12 +218,15 @@ enum PDFStatement {
         let inMatches = credits.contains { abs($0 - received) < 0.005 }
         if outMatches && inMatches { return true }
         // Amex moves balances between "Pay In Full" and "Pay Over Time" with a matching charge and
-        // credit that the reader leaves out, because they cancel. Then both printed totals exceed
-        // ours by exactly the same amount, which is as good a proof as matching outright.
-        for p in purchases where p > 0 {
-            for c in credits where c > 0 {
-                let moreIn = c - received
-                if moreIn > 0.005, extraOptions.contains(where: { abs(p + $0 - spent - moreIn) < 0.005 }) { return true }
+        // credit that the reader leaves out, because they cancel. Only accept that tolerance when
+        // internal adjustment pairs were actually removed (so missed equal charges/refunds never pass).
+        if removedAdjustments > 0.005 {
+            for p in purchases where p > 0 {
+                for c in credits where c > 0 {
+                    let moreIn = c - received
+                    if abs(moreIn - removedAdjustments) < 0.005,
+                       extraOptions.contains(where: { abs(p + $0 - spent - moreIn) < 0.005 }) { return true }
+                }
             }
         }
         return false
@@ -274,10 +279,10 @@ enum PDFStatement {
     private static let pointsPaidRE = try! NSRegularExpression(pattern: #"(?m)^(\d\d)/(\d\d) .{4,70}? (\d[\d,]*\.\d\d) ([\d,]+)\s*$"#)
     private static let detectLast4RE = try! NSRegularExpression(pattern: #"(?:ending in|account ending|acct ending|account number|account #|card number)[^0-9]{0,40}?(?:[x*•\d]{1,}[\s-]){0,3}(\d{4,5})\b"#, options: .caseInsensitive)
     private static let phoneSuffixRE = try! NSRegularExpression(pattern: #"(?:\b1[\s.-])?\(?\b\d{3}\)?[\s.-]\d{3}[\s.-]$"#)
-    private static let namedPeriodRE = try! NSRegularExpression(pattern: #"\b([A-Z][a-z]{2})[a-z]*\.? (\d{1,2})(?:, (\d{4}))?\s*(?:[–—-]|through|to)?\s*([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}), (\d{4})"#)
+    private static let namedPeriodRE = try! NSRegularExpression(pattern: #"\b([A-Za-z]{3})[a-zA-Z]*\.? (\d{1,2})(?:, (\d{4}))?\s*(?:[–—-]|through|to)?\s*([A-Za-z]{3})[a-zA-Z]*\.? (\d{1,2}), (\d{4})"#, options: .caseInsensitive)
     private static let slashedPeriodRE = try! NSRegularExpression(pattern: #"(\d{1,2}/\d{1,2}/\d{2,4}) ?(?:[–—-]|through|to) ?(\d{1,2}/\d{1,2}/\d{2,4})"#)
     private static let numericDateRE = try! NSRegularExpression(pattern: #"\b(\d{1,2}/\d{1,2}/(?:\d{4}|\d{2}))\b"#)
-    private static let namedDateRE = try! NSRegularExpression(pattern: #"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4})\b"#)
+    private static let namedDateRE = try! NSRegularExpression(pattern: #"\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4})\b"#, options: .caseInsensitive)
     private static let fileFullDateRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)"#)
     private static let fileMonthRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})[-_.](0[1-9]|1[0-2])(?!\d)"#)
     private static let fileYearRE = try! NSRegularExpression(pattern: #"(?<!\d)(20\d{2})(?!\d)"#)
@@ -424,8 +429,11 @@ enum PDFStatement {
     }
 
     /// The billing period printed in a PDF statement file, as yyyy-MM-dd; nil when it prints none.
-    nonisolated static func period(ofPDF data: Data) -> (start: String, end: String)? {
-        guard let doc = PDFDocument(data: data), !doc.isLocked else { return nil }
+    nonisolated static func period(ofPDF data: Data, password: String? = nil) -> (start: String, end: String)? {
+        guard let doc = PDFDocument(data: data) else { return nil }
+        if doc.isLocked {
+            guard let password, doc.unlock(withPassword: password) else { return nil }
+        }
         let text = (0..<min(doc.pageCount, 3)).compactMap { doc.page(at: $0)?.string }.joined(separator: "\n")
         guard let period = statementPeriod(text) else { return nil }
         return (DateParsing.iso.string(from: period.start), DateParsing.iso.string(from: period.end))
@@ -453,12 +461,23 @@ enum PDFStatement {
             let end = String(text[r]).split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
             if let d = slashDate(end), Calendar.current.component(.year, from: d) >= 2000 { return d }
         }
-        // Most statements say it outright.
+        // Most statements say it outright (numeric or named dates like "Closing Date: March 31, 2024").
         if let r = text.range(of: #"(?i)(closing date|statement closing date|closing date of billing cycle|statement date)[:\s]+(\d{1,2}/\d{1,2}/\d{2,4})"#,
                               options: .regularExpression) {
             let s = String(text[r]).split(whereSeparator: { $0.isWhitespace || $0 == ":" }).last.map(String.init) ?? ""
             if let d = slashDate(s),
                Calendar.current.component(.year, from: d) >= 2000 { return d }
+        }
+        if let r = text.range(of: #"(?i)(closing date|statement closing date|closing date of billing cycle|statement date)[:\s]+((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2}, \d{4})"#,
+                              options: .regularExpression) {
+            let matched = String(text[r])
+            if let dm = namedDateRE.firstMatch(in: matched, range: NSRange(matched.startIndex..., in: matched)),
+               let dr = Range(dm.range(at: 1), in: matched) {
+                let s = String(matched[dr]).replacingOccurrences(of: ".", with: "")
+                for f in ["MMMM d, yyyy", "MMM d, yyyy"] {
+                    if let d = DateParsing.parse(s, format: f), Calendar.current.component(.year, from: d) >= 2000 { return d }
+                }
+            }
         }
         return nil
     }
@@ -538,6 +557,7 @@ enum PDFStatement {
         /// Sections whose rows add up to the "Total …" line the statement prints.
         var matched = 0
         var mismatched: [String] = []
+        var removedAdjustments: Double = 0
         var score: Int { matched * 10 - mismatched.count * 10 }
     }
 
@@ -617,9 +637,9 @@ enum PDFStatement {
             // The caption under a picture of a paid check ("03/11 Amount $16,550.00") repeats a check already listed.
             if description.caseInsensitiveCompare("amount") == .orderedSame { return }
             var amount = rawAmount
-            sectionSum += abs(rawAmount); sectionCount += 1
             if sectionIsCredit && amount > 0 && !signsAsPrinted { amount = -amount }
             if ledgerStyle { amount = sectionIsCredit ? -abs(rawAmount) : abs(rawAmount) }
+            sectionSum += amount; sectionCount += 1
             out.rows.append(CanonicalRow(date: DateParsing.iso.string(from: date), description: description,
                                          amount: (amount * 100).rounded() / 100))
         }
@@ -647,11 +667,23 @@ enum PDFStatement {
                 }
             }
         }
-        /// "Total Deposits & Credits $124,416.93": does it agree with the rows we just read?
+        /// "Total Deposits & Credits $124,416.93" or "2 Total Checks Paid $19,300.00": does it agree with the rows we just read?
+        func isTotalLine(_ tokens: [String]) -> Bool {
+            if tokens.first?.lowercased() == "total" { return true }
+            return tokens.count >= 2 && tokens[0].allSatisfy(\.isNumber) && tokens[1].lowercased() == "total"
+        }
         func reconcile(_ line: String, tokens: [String]) {
-            guard sectionCount > 0, !sectionTitle.isEmpty, line.lowercased().hasPrefix("total " + sectionTitle.lowercased()),
+            let trimmed = tokens.first?.allSatisfy(\.isNumber) == true ? tokens.dropFirst().joined(separator: " ") : line
+            guard sectionCount > 0, !sectionTitle.isEmpty, trimmed.lowercased().hasPrefix("total " + sectionTitle.lowercased()),
                   let last = tokens.last, isMoney(last), let printed = parseMoney(last) else { return }
-            if abs(abs(printed) - sectionSum) < 0.005 { out.matched += 1 } else { out.mismatched.append(sectionTitle) }
+            let expected = (sectionIsCredit || ledgerStyle) ? abs(sectionSum) : sectionSum
+            let matchesAmount = abs(abs(printed) - abs(expected)) < 0.005
+            let matchesSign = sectionIsCredit || ledgerStyle || (printed >= 0 ? sectionSum >= -0.005 : sectionSum <= 0.005)
+            if matchesAmount && matchesSign {
+                out.matched += 1
+            } else {
+                out.mismatched.append(sectionTitle)
+            }
             sectionSum = 0; sectionCount = 0
         }
 
@@ -721,7 +753,7 @@ enum PDFStatement {
             }
             detailFor = nil
             // Checks are listed two to a line: "139 03/11 $16,550.00 141 03/28 $2,750.00".
-            if ledgerStyle, sectionTitle.lowercased().hasPrefix("checks paid"), tokens.first?.lowercased() != "total" {
+            if ledgerStyle, sectionTitle.lowercased().hasPrefix("checks paid"), !isTotalLine(tokens) {
                 for m in checkTripleRE.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
                     func group(_ i: Int) -> String { Range(m.range(at: i), in: line).map { String(line[$0]) } ?? "" }
                     if let (date, _) = leading([group(2)][...]), let amount = parseMoney(group(3)) {
@@ -747,7 +779,7 @@ enum PDFStatement {
                 }
                 continue
             }
-            if tokens.first?.lowercased() == "total" { reconcile(line, tokens: tokens); continue }
+            if isTotalLine(tokens) { reconcile(line, tokens: tokens); continue }
             // Captions under pictures of paid checks ("001234567890 FEB 23 #0000000178 $180.00") repeat the Checks Paid rows.
             // (Ten digits: a store number such as "DUNKIN #365296" is a real purchase.)
             if tokens.contains(where: { $0.hasPrefix("#") && $0.count >= 10 && $0.dropFirst().allSatisfy(\.isNumber) }) { continue }
@@ -776,34 +808,47 @@ enum PDFStatement {
             var amountToken = trailing.first
             if trailing.count == 2, trailing[1].contains("$"), !trailing[0].contains("$") { amountToken = trailing[1] }
             guard let amountToken, var amount = parseMoney(amountToken) else { continue }
-            // Capital One prints a payment as "AUTOPAY PYMT - $42.45": the minus stands apart.
-            if tokens.last == "-" { tokens.removeLast(); amount = -abs(amount) }
+            // Capital One prints a payment as "AUTOPAY PYMT - $42.45": the minus stands apart from the "$".
+            // Only treat a standalone "-" as a sign in credit/headless/signsAsPrinted contexts so a truncated
+            // purchase name like "WOGIES BAR & GRILL - $42.45" inside Purchases is not inverted to a refund.
+            if tokens.last == "-", amountToken.hasPrefix("$"), sectionIsCredit || signsAsPrinted || sectionTitle.isEmpty {
+                tokens.removeLast()
+                amount = -abs(amount)
+            }
             pending = nil
             let before = out.rows.count
             add(date, checkNumber.map { "Check #\($0)" } ?? tokens.joined(separator: " "), amount)
             if ledgerStyle, out.rows.count > before { detailFor = out.rows.count - 1; detailsTaken = 0 }
         }
-        out.rows = removeInternalAdjustments(out.rows)
+        let cleaned = removeInternalAdjustmentsWithTotal(out.rows)
+        out.rows = cleaned.rows
+        out.removedAdjustments = cleaned.removed
         return out
     }
 
     /// Amex moves balances between "Pay In Full" and "Pay Over Time" with a matching
     /// DEBIT ADJUSTMENT / CREDIT ADJUSTMENT pair. They cancel out and aren't real spending.
     static func removeInternalAdjustments(_ rows: [CanonicalRow]) -> [CanonicalRow] {
+        removeInternalAdjustmentsWithTotal(rows).rows
+    }
+
+    static func removeInternalAdjustmentsWithTotal(_ rows: [CanonicalRow]) -> (rows: [CanonicalRow], removed: Double) {
         var out = rows
+        var removed = 0.0
         let isAdjustment = { (r: CanonicalRow) in r.description.uppercased().contains("ADJUSTMENT") }
         var i = 0
         while i < out.count {
             if isAdjustment(out[i]),
                let j = out.indices.first(where: { $0 != i && isAdjustment(out[$0]) && out[$0].date == out[i].date
                                                   && abs(out[$0].amount + out[i].amount) < 0.005 }) {
+                removed += abs(out[i].amount)
                 out.remove(at: max(i, j)); out.remove(at: min(i, j))
                 i = 0
                 continue
             }
             i += 1
         }
-        return out
+        return (out, removed)
     }
 
     private static func parseMoney(_ token: String) -> Double? {
@@ -843,18 +888,25 @@ enum PDFStatement {
             return nil
         }
         let i0 = tokens.startIndex
-        if tokens.count >= 2, let mi = monthNames.firstIndex(of: String(first.lowercased().prefix(3))),
-           first.count <= 5, let day = Int(tokens[tokens.index(after: i0)].trimmingCharacters(in: CharacterSet(charactersIn: ","))),
-           let date = withYear(month: mi + 1, day: day) {
-            // "Sep 16, 2026 PAYPAL…" (Coinbase): the year is printed, so use it.
+        let monthToken = first.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let fullMonths: [String: Int] = [
+            "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
+            "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8,
+            "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11,
+            "dec": 12, "december": 12,
+        ]
+        if tokens.count >= 2, let month = fullMonths[monthToken],
+           let day = Int(tokens[tokens.index(after: i0)].trimmingCharacters(in: CharacterSet(charactersIn: ","))),
+           (1...31).contains(day) {
+            // "Sep 16, 2026 PAYPAL…" or "Feb 29, 2024 …": check an explicit year before validating leap days.
             if tokens.count >= 3 {
                 let third = tokens[tokens.index(i0, offsetBy: 2)]
                 if third.count == 4, let year = Int(third), (1990...2100).contains(year),
-                   let exact = validDate(year: year, month: mi + 1, day: day) {
+                   let exact = validDate(year: year, month: month, day: day) {
                     return (exact, 3)
                 }
             }
-            return (date, 2)
+            if let date = withYear(month: month, day: day) { return (date, 2) }
         }
         return nil
     }

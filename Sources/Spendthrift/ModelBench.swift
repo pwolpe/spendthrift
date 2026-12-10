@@ -29,10 +29,10 @@ enum ModelBench {
     /// One model against another on the same cases. A case a model gave no answer to scores nothing.
     /// A difference counts only beyond two standard errors (and at least a point): on a hundred
     /// cases two models that are equally good routinely land a few apart.
-    static func compare(_ candidate: [String: Double], with current: [String: Double]) -> Comparison {
+    static func compare(_ candidate: [String: Double], with current: [String: Double], missingScore: Double = 0) -> Comparison {
         let keys = Set(candidate.keys).union(current.keys)
         guard keys.count >= 2 else { return Comparison(standing: .same, difference: 0, margin: 1) }
-        let gaps = keys.map { (candidate[$0] ?? 0) - (current[$0] ?? 0) }
+        let gaps = keys.map { (candidate[$0] ?? missingScore) - (current[$0] ?? missingScore) }
         let n = Double(gaps.count), mean = gaps.reduce(0, +) / n
         let spread = (gaps.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / (n - 1)).squareRoot()
         let margin = max(2 * spread / n.squareRoot(), 0.01)
@@ -160,16 +160,21 @@ enum ModelBench {
     /// price ("x-pro" beside "x"): the plain one stands for both.
     static func candidates(for current: Listed, among listed: [Listed], makers: Set<String>, now: Date = .now) -> [String] {
         let oldest = now.timeIntervalSince1970 - 120 * 86_400
+        let hasFinitePrice = current.price.isFinite && current.price > 0
         var pool = listed.filter { m in
-            makers.contains(m.maker) && m.id != current.id && !m.id.contains(":") && !m.id.hasPrefix("~") && m.created >= oldest
-                && m.price <= current.price * 2 && (m.maker != current.maker || m.created > current.created)
+            makers.contains(m.maker) && m.id != current.id && !m.id.contains(":") && !m.id.contains("~") && m.created >= oldest
+                && (!hasFinitePrice || m.price <= current.price * 2) && (m.maker != current.maker || m.created > current.created)
         }.sorted { ($0.created, $1.id) > ($1.created, $0.id) }
         pool = pool.filter { m in !pool.contains { $0.id != m.id && m.id.hasPrefix($0.id + "-") && $0.price == m.price } }
         var out: [String] = []
         for maker in makers.sorted() {
             let theirs = pool.filter { $0.maker == maker }
-            out += theirs.filter { $0.price >= current.price / 2 }.prefix(2).map(\.id)
-            out += theirs.filter { $0.price < current.price / 2 }.prefix(1).map(\.id)
+            if hasFinitePrice {
+                out += theirs.filter { $0.price >= current.price / 2 }.prefix(2).map(\.id)
+                out += theirs.filter { $0.price < current.price / 2 }.prefix(1).map(\.id)
+            } else {
+                out += theirs.prefix(3).map(\.id)
+            }
         }
         return out
     }
@@ -741,13 +746,24 @@ enum ModelBench {
 
         // Does each writing model answer the tiny request the welcome screen sends to prove a key works?
         var keyCheckFails: Set<String> = []
-        if setup.only.isEmpty {
+        if setup.only.isEmpty, spent < setup.budget {
+            let meter = Meter()
             await withTaskGroup(of: (String, Bool).self) { group in
                 for model in writers {
-                    group.addTask { (model, await CloudAI.$benchmarking.withValue(true) { await CloudAI.$modelOverride.withValue(model) { await CloudAI.test() == nil } }) }
+                    group.addTask {
+                        let ok = await Meter.$current.withValue(meter) {
+                            await CloudAI.$benchmarking.withValue(true) {
+                                await CloudAI.$modelOverride.withValue(model) {
+                                    await CloudAI.test() == nil
+                                }
+                            }
+                        }
+                        return (model, ok)
+                    }
                 }
                 for await (model, ok) in group where !ok { keyCheckFails.insert(model) }
             }
+            spent += meter.cost
         }
 
         // The verdicts.
@@ -771,10 +787,13 @@ enum ModelBench {
                 var gains: [Double] = [], cost = 0.0, costWeight = 0.0, waited = 0.0, waitedNow = 0.0
                 for job in ran {
                     guard let mine = job.results[model], let theirs = job.results[current] else { continue }
-                    let against = compare(mine.cases, with: theirs.cases)
+                    // A model that failed to answer most cases (or answered zero) must never tie or beat the current model.
+                    let missingPenalty = job.actsAlone ? -2.0 : 0.0
+                    let against = compare(mine.cases, with: theirs.cases, missingScore: missingPenalty)
                     var standing = against.standing
+                    if !theirs.cases.isEmpty, mine.cases.count * 2 < theirs.cases.count { standing = .worse }
                     // Where answers are acted on unasked, more wrong ones is worse, however many more were right.
-                    if job.actsAlone, compare(mine.cases.mapValues { min($0, 0) }, with: theirs.cases.mapValues { min($0, 0) }).standing == .worse { standing = .worse }
+                    if job.actsAlone, compare(mine.cases.mapValues { min($0, 0) }, with: theirs.cases.mapValues { min($0, 0) }, missingScore: -2.0).standing == .worse { standing = .worse }
                     entrant.standings[job.title] = standing
                     marks[model, default: [:]][job.key] = standing == .better ? " ▲" : standing == .worse ? " ▼" : ""
                     gains.append(against.difference)

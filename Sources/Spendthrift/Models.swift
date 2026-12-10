@@ -391,17 +391,27 @@ struct Month: Hashable, Comparable, Identifiable {
         month = c.month ?? 1
     }
     init?(key: String) {
-        let parts = key.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 2 else { return nil }
-        year = parts[0]; month = parts[1]
+        let parts = key.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, let y = Int(parts[0]), let m = Int(parts[1]),
+              (1...12).contains(m), (1900...2200).contains(y) else { return nil }
+        year = y; month = m
     }
+
+    private static let wideMonthNames: [String] = {
+        let s = Calendar.current.monthSymbols
+        return s.count == 12 ? s : ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    }()
+    private static let shortMonthNames: [String] = {
+        let s = Calendar.current.shortMonthSymbols
+        return s.count == 12 ? s : ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    }()
 
     var id: String { key }
     var key: String { String(format: "%04d-%02d", year, month) }
     var firstDay: Date { Calendar.current.date(from: DateComponents(year: year, month: month, day: 1)) ?? .now }
-    var name: String { firstDay.formatted(.dateTime.month(.wide)) }
-    var title: String { firstDay.formatted(.dateTime.month(.wide).year()) }
-    var shortName: String { firstDay.formatted(.dateTime.month(.abbreviated)) }
+    var name: String { (1...12).contains(month) ? Self.wideMonthNames[month - 1] : firstDay.formatted(.dateTime.month(.wide)) }
+    var title: String { (1...12).contains(month) ? "\(Self.wideMonthNames[month - 1]) \(year)" : firstDay.formatted(.dateTime.month(.wide).year()) }
+    var shortName: String { (1...12).contains(month) ? Self.shortMonthNames[month - 1] : firstDay.formatted(.dateTime.month(.abbreviated)) }
 
     func adding(_ months: Int) -> Month {
         let total = year * 12 + (month - 1) + months

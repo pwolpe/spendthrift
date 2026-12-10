@@ -152,6 +152,10 @@ struct CSVTable {
     init(data: Data) throws {
         guard let text = Self.decodeText(data) else { throw ReadError.unreadable }
         let all = CSV.parse(text, delimiter: CSV.detectDelimiter(text))
+        try self.init(parsedRows: all)
+    }
+
+    init(parsedRows all: [[String]]) throws {
         guard !all.isEmpty else { throw ReadError.empty }
 
         // Banks sometimes put summary lines above the real table. Use the most
@@ -168,7 +172,7 @@ struct CSVTable {
         // Header if the first row has no dates and no money values.
         let first = body[0]
         let looksLikeData = first.contains { DateParsing.guessFormat(for: [$0]) != nil }
-            || first.contains { MoneyParsing.parse($0) != nil && $0.contains(where: \.isNumber) && $0.contains(".") }
+            || first.contains { MoneyParsing.parse($0) != nil && $0.contains(where: \.isNumber) && ($0.contains(".") || $0.contains(",")) }
         if !looksLikeData {
             header = first
             body.removeFirst()
@@ -231,7 +235,14 @@ enum DateParsing {
 
     static func clean(_ s: String) -> String {
         var v = s.trimmingCharacters(in: .whitespaces)
-        if v.count > 10, v.first?.isNumber == true, v.contains("T") { v = String(v.prefix(10)) }
+        // Strip ISO-8601 time suffix ("2026-10-14T12:00:00Z") only when the prefix is actually YYYY-MM-DDT.
+        if v.utf8.count > 10 {
+            let bytes = Array(v.utf8.prefix(11))
+            if bytes[4] == 45 && bytes[7] == 45 && (bytes[10] == 84 || bytes[10] == 116),
+               [0, 1, 2, 3, 5, 6, 8, 9].allSatisfy({ bytes[$0] >= 48 && bytes[$0] <= 57 }) {
+                v = String(v.prefix(10))
+            }
+        }
         return v
     }
 
@@ -359,13 +370,14 @@ enum ColumnDetector {
             // A column of whole numbers (yen, won, or dollars to the dollar) is money only when its heading says so:
             // otherwise check numbers and reference numbers would be.
             let wholeNumbersOK = ["amount", "debit", "credit", "withdraw", "deposit", "money", "price", "cost", "paid", "spent"].contains(where: names[i].contains)
-            return ok * 10 >= vals.count * 9 && vals.contains { $0.contains(".") || $0.contains("$") || wholeNumbersOK }
+            return ok * 10 >= vals.count * 9 && vals.contains { $0.contains(".") || $0.contains(",") || $0.contains("$") || $0.contains("€") || $0.contains("£") || wholeNumbersOK }
         }
-        var amount: Int? = moneyColumns.first { names[$0].contains("amount") }
         let debit = moneyColumns.first { isDebit(names[$0]) }
         let credit = moneyColumns.first { isCredit(names[$0]) }
-        if amount == nil, debit == nil || credit == nil { amount = moneyColumns.first }
-        guard amount != nil || (debit != nil && credit != nil) else { return nil }
+        let hasPairedDebitCredit = debit != nil && credit != nil && debit != credit
+        var amount: Int? = hasPairedDebitCredit ? nil : moneyColumns.first { names[$0].contains("amount") }
+        if amount == nil, !hasPairedDebitCredit { amount = moneyColumns.first }
+        guard amount != nil || hasPairedDebitCredit else { return nil }
 
         // Description
         let used = Set([preferredDate.0, amount, debit, credit].compactMap { $0 })
@@ -463,14 +475,16 @@ enum Normalizer {
         let categoryColumn = BankCategory.column(in: table, mapping: m)
         for r in table.rows {
             guard let rawDate = r[safe: m.dateColumn],
-                  let date = DateParsing.parse(rawDate, format: m.dateFormat) else { skipped += 1; continue }
+                  let date = DateParsing.parse(rawDate, format: m.dateFormat),
+                  (1990...2100).contains(Calendar.current.component(.year, from: date)) else { skipped += 1; continue }
             let desc = (r[safe: m.descriptionColumn] ?? "")
                 .split(whereSeparator: \.isWhitespace).joined(separator: " ")
             var spent: Double
             if let a = m.amountColumn {
                 guard let v = r[safe: a].flatMap(MoneyParsing.parse) else { skipped += 1; continue }
                 if let t = m.typeColumn, let direction = r[safe: t].flatMap({ direction(ofType: $0.trimmingCharacters(in: .whitespaces).lowercased()) }) {
-                    spent = abs(v) * Double(direction)
+                    let sign = m.purchasesAreNegative ? -direction : direction
+                    spent = abs(v) * Double(sign)
                 } else {
                     spent = m.purchasesAreNegative ? -v : v
                 }

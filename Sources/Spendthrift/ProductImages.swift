@@ -5,20 +5,27 @@ import AppKit
 /// kept on disk. The order history has no pictures in it; the shop serves a small one for most
 /// products at a fixed address. Only the product number is sent. A product with no picture is
 /// remembered as such, and shows the icon for its kind of thing instead.
-@MainActor @Observable
+@MainActor
 final class ProductImages {
     static let shared = ProductImages()
 
-    private(set) var images: [String: NSImage] = [:]
-    @ObservationIgnored private var missing: Set<String> = []
-    @ObservationIgnored private var loading: Set<String> = []
-    @ObservationIgnored private var waiting: [String] = []
-    @ObservationIgnored private var running = 0
-    @ObservationIgnored private var missingSaveTask: Task<Void, Never>?
-    @ObservationIgnored private let folder = BudgetPaths().root.appendingPathComponent("Products", isDirectory: true)
-    @ObservationIgnored private var missingFile: URL { folder.appendingPathComponent("none.json") }
+    /// One observable cell per ASIN so each loaded thumbnail redraws only its own row.
+    @MainActor @Observable
+    final class Slot {
+        var image: NSImage?
+    }
+
+    private var slots: [String: Slot] = [:]
+    private var missing: Set<String> = []
+    private var missingLoaded = false
+    private var loading: Set<String> = []
+    private var waiting: [String] = []
+    private var running = 0
+    private var missingSaveTask: Task<Void, Never>?
+    private let folder = BudgetPaths().root.appendingPathComponent("Products", isDirectory: true)
+    private var missingFile: URL { folder.appendingPathComponent("none.json") }
     /// Off in test runs, so a snapshot never waits on the network.
-    @ObservationIgnored private let online = ProcessInfo.processInfo.environment["SPENDTHRIFT_NO_CLOUD"] == nil
+    private let online = ProcessInfo.processInfo.environment["SPENDTHRIFT_NO_CLOUD"] == nil
 
     private enum FetchResult: Sendable {
         case found(Data)
@@ -27,14 +34,32 @@ final class ProductImages {
     }
 
     private init() {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        missing = Set((try? Data(contentsOf: missingFile)).flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? [])
+        let dir = folder, file = missingFile
+        Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let loaded = Set((try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? [])
+            await MainActor.run {
+                self.missing.formUnion(loaded)
+                self.missingLoaded = true
+                if !loaded.isEmpty { self.waiting.removeAll { loaded.contains($0) } }
+            }
+        }
+    }
+
+    private let missingSaveQueue = DispatchQueue(label: "Spendthrift.ProductImages.missingSave", qos: .utility)
+
+    private func slot(for asin: String) -> Slot {
+        if let existing = slots[asin] { return existing }
+        let created = Slot()
+        slots[asin] = created
+        return created
     }
 
     /// The picture, if it is already here. Asking starts a background disk load or fetch when it isn't.
     func image(for asin: String?) -> NSImage? {
-        guard let asin, asin.count == 10 else { return nil }
-        if let image = images[asin] { return image }
+        guard let asin, asin.count == 10, asin.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        let cell = slot(for: asin)
+        if let image = cell.image { return image }
         if missing.contains(asin) || loading.contains(asin) { return nil }
         loading.insert(asin)
         let file = folder.appendingPathComponent("\(asin).jpg")
@@ -42,13 +67,13 @@ final class ProductImages {
         Task.detached(priority: .utility) {
             if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
                 await MainActor.run {
-                    self.images[asin] = image
+                    cell.image = image
                     self.loading.remove(asin)
                 }
                 return
             }
             await MainActor.run {
-                guard allowNetwork else { self.loading.remove(asin); return }
+                guard allowNetwork, !self.missing.contains(asin) else { self.loading.remove(asin); return }
                 self.waiting.append(asin)
                 self.pump()
             }
@@ -59,8 +84,10 @@ final class ProductImages {
     /// A few at a time: a long list scrolling past shouldn't open hundreds of connections.
     private func pump() {
         while running < 6, let asin = waiting.popLast() {
+            if missing.contains(asin) { loading.remove(asin); continue }
             running += 1
             let file = folder.appendingPathComponent("\(asin).jpg")
+            let cell = slot(for: asin)
             Task {
                 let result = await Self.fetch(asin)
                 running -= 1
@@ -68,8 +95,11 @@ final class ProductImages {
                 switch result {
                 case .found(let data):
                     if let image = NSImage(data: data) {
-                        images[asin] = image
+                        cell.image = image
                         Task.detached(priority: .utility) { try? data.write(to: file, options: .atomic) }
+                    } else {
+                        missing.insert(asin)
+                        scheduleMissingSave()
                     }
                 case .missing:
                     // Not there (the shop answers with a one-pixel blank or 404): don't ask again.
@@ -88,10 +118,11 @@ final class ProductImages {
         missingSaveTask?.cancel()
         let snapshot = Array(missing)
         let target = missingFile
+        let queue = missingSaveQueue
         missingSaveTask = Task {
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled else { return }
-            Task.detached(priority: .utility) {
+            queue.async {
                 if let list = try? JSONEncoder().encode(snapshot) { try? list.write(to: target, options: .atomic) }
             }
         }
@@ -104,7 +135,7 @@ final class ProductImages {
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let status = (response as? HTTPURLResponse)?.statusCode else { return .failed }
-        if status == 200 { return data.count > 500 ? .found(data) : .missing }
+        if status == 200 { return data.count > 500 && NSImage(data: data) != nil ? .found(data) : .missing }
         if status == 404 { return .missing }
         return .failed
     }
@@ -115,7 +146,6 @@ struct ProductThumb: View {
     let asin: String?
     let kind: String
     var size: CGFloat = 36
-    @State private var pictures = ProductImages.shared
 
     static func symbol(for kind: String) -> String {
         switch kind {
@@ -159,7 +189,7 @@ struct ProductThumb: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
         Group {
-            if let image = pictures.image(for: asin) {
+            if let image = ProductImages.shared.image(for: asin) {
                 // Product shots come on white: keep the white, so they look the same in light and dark.
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
                     .padding(size * 0.08)

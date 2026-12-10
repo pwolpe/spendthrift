@@ -74,14 +74,17 @@ enum Spreadsheet {
         let strings = unzip(url, entry: "xl/sharedStrings.xml").map(SharedStrings.parse) ?? []
         var rows = Sheet.parse(sheetXML, strings: strings)
         guard !rows.isEmpty else { throw CSVTable.ReadError.empty }
+        // OOXML omits trailing blank cells; pad every table row to the full column width so rows with
+        // an empty rightmost column (such as Debit/Credit or optional Memo) are never dropped.
+        let width = rows.map(\.count).max() ?? 0
+        guard width > 0 else { throw CSVTable.ReadError.empty }
+        let tableStart = rows.firstIndex { $0.count >= min(3, width) } ?? 0
+        for r in tableStart..<rows.count where rows[r].count < width {
+            rows[r].append(contentsOf: repeatElement("", count: width - rows[r].count))
+        }
         // Excel stores dates as day counts (46300 = a day in 2026). Convert columns whose data rows are such numbers.
-        var widthCounts: [Int: Int] = [:]
-        for r in rows where r.count >= 3 { widthCounts[r.count, default: 0] += 1 }
-        let tableWidth = widthCounts.max { $0.value < $1.value || ($0.value == $1.value && $0.key < $1.key) }?.key ?? (rows.map(\.count).max() ?? 0)
-        let tableStart = rows.firstIndex { $0.count == tableWidth } ?? 0
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(identifier: "UTC")!
-        let width = rows.map(\.count).max() ?? 0
         for column in 0..<width {
             let headerRow = tableStart < rows.count && column < rows[tableStart].count ? rows[tableStart][column] : ""
             let firstIsSerial = Double(headerRow).map { $0 >= 32874 && $0 <= 73050 } ?? false
@@ -100,8 +103,7 @@ enum Spreadsheet {
                 }
             }
         }
-        let csv = rows.map { $0.map(CSV.escape).joined(separator: ",") }.joined(separator: "\n")
-        return try CSVTable(data: Data(csv.utf8))
+        return try CSVTable(parsedRows: rows)
     }
 
     private static func unzip(_ url: URL, entry: String) -> Data? {

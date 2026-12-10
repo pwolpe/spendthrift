@@ -85,7 +85,9 @@ struct OrdersView: View {
     var body: some View {
         @Bindable var store = store
         let everything = rows(ignoringCategory: true)
-        let list = store.orderKind == nil ? everything : everything.filter { $0.kind == store.orderKind }
+        let activeKind = store.orderOnly == nil ? store.orderKind : nil
+        let filteredByKind = activeKind == nil ? everything : everything.filter { $0.kind == activeKind }
+        let list = filteredByKind.isEmpty && activeKind != nil ? everything : filteredByKind
         let finding = !store.orderSearch.trimmingCharacters(in: .whitespaces).isEmpty
         MaybeScroll(scrolls: scrolls) {
             VStack(alignment: .leading, spacing: 18) {
@@ -114,7 +116,7 @@ struct OrdersView: View {
                 } else if store.orderOnly != nil {
                     OrderListingView(list: list, scrolls: scrolls, cacheKey: listCacheKey)
                 } else {
-                    if plain, let memory = OrderHabits.onThisDay(store.bought(), today: Date()) { OnThisDayCard(memory: memory) }
+                    if plain, let memory = store.cached("order-on-this-day|\(DateParsing.iso.string(from: .now))", make: { OrderHabits.onThisDay(store.bought(), today: Date()) }) { OnThisDayCard(memory: memory) }
                     if plain { shortVersion(list) }
                     total(list)
                     if !finding {
@@ -783,7 +785,12 @@ private struct ItemRowView: View {
                         }
                         HStack(spacing: 8) {
                             ShopLink(title: "See It on Amazon", url: row.item.productURL)
-                            Button("The Whole Order", systemImage: "shippingbox") { store.navigate { store.orderOnly = row.item.orderID } }
+                            Button("The Whole Order", systemImage: "shippingbox") {
+                                store.navigate {
+                                    store.orderKind = nil
+                                    store.orderOnly = row.item.orderID
+                                }
+                            }
                                 .help("Everything that was ordered with it")
                         }
                         .controlSize(.small)

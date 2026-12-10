@@ -9,7 +9,8 @@ extension BudgetStore {
     /// Only what the page shows is given. `basis` changes whenever the figures do.
     func overviewFacts(_ data: CashFlowData, period: ReportPeriod) -> (basis: String, facts: [String]) {
         let money = { (v: Double) in Money.format(v, cents: false) }
-        let basisMode = overviewIncomeBasis
+        let basisMode: IncomeBasis = (overviewIncomeBasis == .payOnly && data.income <= 0.5 && data.fromInvestments > 0.5)
+            ? .withInvestments : overviewIncomeBasis
         let includeTaxes = payOnlyIncludesTaxes
         var facts = ["Stretch: \(data.title)\(data.dateRangeLabel.isEmpty ? "" : " (\(data.dateRangeLabel))").",
                      "Focus: \(basisMode == .payOnly ? "earned pay alone, excluding investment gains, losses and payouts" : "all income including investment payouts").",
@@ -54,7 +55,8 @@ extension BudgetStore {
     /// checked" without working out the figures, which costs a tenth of a second the opening page
     /// does not have. Anything that could alter the figures alters one of these counts.
     private var glance: String {
-        "\(library.entries.count)|\(library.merchants.count)|\(library.tidy?.changes.count ?? 0)|\(library.dismissedInsights.count)|\(library.sources?.count ?? 0)"
+        let apartCount = library.accounts.reduce(0) { $0 + ($1.apart != nil ? 1 : 0) }
+        return "\(library.entries.count)|\(library.merchants.count)|\(library.tidy?.changes.count ?? 0)|\(library.dismissedInsights.count)|\(library.sources?.count ?? 0)|\(apartCount)|\(Int(transactionsAmountSum))|\(revision)"
     }
 
     /// The sentences shown last time, if the library looks untouched since they were checked against
@@ -68,16 +70,20 @@ extension BudgetStore {
     /// Checks the kept sentences against today's figures, writes new ones if they no longer match,
     /// and remembers the library's fingerprint so the next opening can show them at once.
     func confirmRead(_ key: String, basis: String, facts: [String]) async {
-        var glances = (UserDefaults.standard.dictionary(forKey: "readGlances") as? [String: String]) ?? [:]
+        let startRevision = revision
+        let startGlance = glance
         if keptRead(key, basis: basis) == nil {
             // What was shown at a glance is out of date: take it down before asking for better.
+            var glances = (UserDefaults.standard.dictionary(forKey: "readGlances") as? [String: String]) ?? [:]
             glances[key] = nil
             UserDefaults.standard.set(glances, forKey: "readGlances")
             readsChecked += 1
             guard await read(key, basis: basis, facts: facts) != nil else { return }
         }
-        glances[key] = glance
-        UserDefaults.standard.set(glances, forKey: "readGlances")
+        guard !Task.isCancelled, revision == startRevision else { return }
+        var fresh = (UserDefaults.standard.dictionary(forKey: "readGlances") as? [String: String]) ?? [:]
+        fresh[key] = startGlance
+        UserDefaults.standard.set(fresh, forKey: "readGlances")
         readsChecked += 1
     }
 
@@ -86,11 +92,8 @@ extension BudgetStore {
         return String(kept.dropFirst(basis.count + 1))
     }
 
-    /// The sentences for these figures, writing them if need be. Nil with no key or no connection.
-    func read(_ key: String, basis: String, facts: [String]) async -> String? {
-        if let kept = keptRead(key, basis: basis) { return kept }
-        guard CloudAI.isEnabled, !facts.isEmpty else { return nil }
-        let system = """
+    /// The default Overview prompt for `read(_:basis:facts:)`.
+    nonisolated static let overviewReadSystem = """
         You are the voice of Spendthrift, a personal money app. You are given figures the app worked out about \
         one person's money over a stretch of time. Write the conclusion a sharp, kind friend would draw from them: \
         one sentence, two at most, 35 words at most. Answer "am I living within my means?" and, if the figures \
@@ -102,17 +105,24 @@ extension BudgetStore {
         subtract, round or estimate. Speak to the person as "you". Plain words, dry and warm. No advice the \
         figures do not support, no lists, no headings, no exclamation marks, no opening such as "Over the last".
         """
+
+    /// The sentences for these figures, writing them if need be. Nil with no key or no connection.
+    /// Every dollar amount and percentage in the reply is verified against `facts` before keeping.
+    func read(_ key: String, basis: String, facts: [String], system: String = BudgetStore.overviewReadSystem, temperature: Double = 0.4) async -> String? {
+        if let kept = keptRead(key, basis: basis) { return kept }
+        guard CloudAI.isEnabled, !facts.isEmpty else { return nil }
+        let startRevision = revision
         let given = facts.joined(separator: "\n")
-        guard let text = await CloudWriter.line(system: system, facts: given, maxTokens: 3_000, temperature: 0.4), !text.isEmpty else { return nil }
-        // Every dollar amount in what was written must be one the app supplied.
-        let allowed = Set(ChatAnalyst.dollarAmounts(in: given))
-        guard ChatAnalyst.dollarAmounts(in: text).allSatisfy(allowed.contains) else { return nil }
+        guard let text = await CloudWriter.line(system: system, facts: given, maxTokens: 3_000, temperature: temperature), !text.isEmpty else { return nil }
+        guard !Task.isCancelled, revision == startRevision else { return nil }
+        // Every dollar amount and percentage in what was written must be one the app supplied.
+        guard ChatAnalyst.numbersAreGrounded(text, in: given) else { return nil }
         var reads = library.reads ?? [:], times = library.readTimes ?? [:]
         reads[key] = basis + "\t" + text
         times[key] = .now
-        if reads.count > 120 {
-            // The oldest go (one never timed is the oldest of all), the newest ninety stay.
-            let newest = reads.keys.sorted { (times[$0] ?? .distantPast, $0) > (times[$1] ?? .distantPast, $1) }.prefix(90)
+        if reads.count > 260 {
+            // The oldest go (one never timed is the oldest of all), the newest 210 stay.
+            let newest = Set(reads.keys.sorted { (times[$0] ?? .distantPast, $0) > (times[$1] ?? .distantPast, $1) }.prefix(210))
             reads = reads.filter { newest.contains($0.key) }
             times = times.filter { newest.contains($0.key) }
         }

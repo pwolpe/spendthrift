@@ -122,7 +122,7 @@ enum WebLookup {
     }
     /// Payments to people, cash and transfers: nothing to find, and not ours to go searching for.
     static func isSearchable(_ text: String) -> Bool {
-        text.range(of: #"(?i)\b(zelle|venmo|paypal|cash app|check|atm|withdraw|deposit|transfer|wire|payment to|autopay)\b"#, options: .regularExpression) == nil
+        text.range(of: #"(?i)\b(zelle|venmo|paypal|cash\s?app|apple\s?cash|checks?|ck#?|atm|withdraw(?:al|als)?|deposits?|transfers?|wires?|fedwire|ach|direct\s?debit|payment to|autopay)\b"#, options: .regularExpression) == nil
     }
 
     static func identify(_ items: [CloudItem]) async -> [String: CloudVerdict] {

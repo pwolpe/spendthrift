@@ -51,19 +51,24 @@ extension BudgetStore {
             return unpacked
         }
         /// Everything readable inside a folder (or an opened zip), a few levels down, zips included.
-        func walk(_ folder: URL, depth: Int) {
+        /// If `confinedTo` is set (an unpacked zip), symlinks and paths resolving outside it are skipped.
+        func walk(_ folder: URL, depth: Int, confinedTo root: URL? = nil) {
             // A shop's order-history export isn't a statement: take its order files and leave the rest alone.
             if let found = OrderExport.files(in: folder) { orders += found; return }
-            guard depth < 4, let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey],
+            guard depth < 4, let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                                                                      options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return }
+            let rootPath = root.map { $0.resolvingSymlinksInPath().standardizedFileURL.path + "/" }
             for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where files.count < 500 {
                 let name = item.lastPathComponent
                 if name.hasPrefix("._") || name == "__MACOSX" { continue }
+                let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if root != nil, vals?.isSymbolicLink == true { continue }
+                if let rootPath, !item.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(rootPath) { continue }
                 let ext = item.pathExtension.lowercased()
-                if (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
-                    if ext != "app" { walk(item, depth: depth + 1) }
+                if vals?.isDirectory == true {
+                    if ext != "app" { walk(item, depth: depth + 1, confinedTo: root) }
                 } else if ext == "zip" {
-                    if let inside = unzipped(item) { walk(inside, depth: depth + 1) }
+                    if let inside = unzipped(item) { walk(inside, depth: depth + 1, confinedTo: inside) }
                 } else if StatementReader.extensions.contains(ext) {
                     files.append(item); fromFolder.insert(item)
                 }
@@ -75,7 +80,7 @@ extension BudgetStore {
             if isDirectory.boolValue, url.pathExtension.lowercased() != "app" {
                 walk(url, depth: 0)
             } else if url.pathExtension.lowercased() == "zip", let inside = unzipped(url) {
-                walk(inside, depth: 0)
+                walk(inside, depth: 0, confinedTo: inside)
             } else if OrderExport.isOrderFile(url) {
                 orders.append(url)
             } else {
@@ -132,6 +137,19 @@ extension BudgetStore {
     func importFilesAsync(_ dropped: [URL], automatic: Bool = false) async {
         // The app runs on the models: no statement is taken until there is a key to reach them with.
         guard CloudAI.hasKeyOrIsTest else { if !automatic { needsKey = true }; return }
+        if isImporting {
+            importQueue.append((dropped, automatic))
+            return
+        }
+        isImporting = true
+        defer {
+            importProgress = nil
+            isImporting = false
+            if !importQueue.isEmpty {
+                let next = importQueue.removeFirst()
+                Task { await self.importFilesAsync(next.urls, automatic: next.automatic) }
+            }
+        }
         let (urls, fromFolder, orderFiles, unpacked) = await Task.detached(priority: .userInitiated) { Self.expand(dropped) }.value
         defer { Self.removeUnpacked(unpacked, keepingThoseUsedBy: pendingImports) }
         if !orderFiles.isEmpty {
@@ -146,7 +164,6 @@ extension BudgetStore {
         let relink = library.entries.isEmpty ? [] : library.importedHashes.subtracting((library.sources ?? []).map(\.id))
         let alreadyHere = library.importedHashes.intersection((library.sources ?? []).map(\.id))
         var already = 0
-        isImporting = true
         // A pile of statements (or the very first one) gets the full show; one new statement doesn't,
         // and neither do statements that are only coming back so their originals can be kept.
         let fresh = library.entries.isEmpty
@@ -169,13 +186,15 @@ extension BudgetStore {
         /// Files go in the moment they're read, so the screens fill up while the rest are still coming.
         func apply(_ url: URL, _ first: Reading) async {
             var reading = first
+            var unlockedPassword: String?
             do {
                 // Some banks lock statements with a password (often part of an ID number). Ask for it.
                 if case .failure(PDFStatement.PDFError.locked) = reading {
                     guard !automatic, let password = askPassword(for: url) else { throw PDFStatement.PDFError.lockedAndSkipped }
+                    unlockedPassword = password
                     let data = try Data(contentsOf: url)
                     let outcome = try await StatementReader.read(url, data: data, password: password)
-                    let period = await Task.detached(priority: .utility) { url.pathExtension.lowercased() == "pdf" ? PDFStatement.period(ofPDF: data) : nil }.value
+                    let period = await Task.detached(priority: .utility) { url.pathExtension.lowercased() == "pdf" ? PDFStatement.period(ofPDF: data, password: password) : nil }.value
                     reading = .success((Self.hash(data), data, outcome, period))
                 }
                 var (hash, data, outcome, period) = try reading.get()
@@ -193,7 +212,7 @@ extension BudgetStore {
                     } else {
                         library.accounts.removeAll { $0.id == accountID }
                     }
-                    outcome = try await StatementReader.read(url, data: data)
+                    outcome = try await StatementReader.read(url, data: data, password: unlockedPassword)
                 }
                 switch outcome {
                 case .ready(let statement):
@@ -279,7 +298,6 @@ extension BudgetStore {
         joinReissuedCards()
         joinSplitBankAccounts()
         importProgress = nil
-        isImporting = false
         if added > 0 { Task { await rematchOrders() } }
         if dropped.count > 0, urls.isEmpty {
             issues.append(ImportIssue(file: dropped[0].lastPathComponent, reason: "There were no statements in that folder."))
@@ -321,6 +339,11 @@ extension BudgetStore {
     func completeImport(_ pending: PendingImport, existingAccount: UUID?, newName: String, mapping: ColumnMapping) {
         pendingImports.removeAll { $0.id == pending.id }
         let rows = Normalizer.rows(from: pending.table, mapping: mapping).rows
+        guard !rows.isEmpty else {
+            Self.removeUnpacked(Self.unpackedFolder(containing: pending.fileURL).map { [$0] } ?? [], keepingThoseUsedBy: pendingImports)
+            showToast("No charges matched those columns. Drop the file again to try different ones.", symbol: "exclamationmark.circle")
+            return
+        }
         var isNew = false
         let accountID: UUID
         if let existingAccount {
@@ -348,17 +371,38 @@ extension BudgetStore {
         Self.removeUnpacked(Self.unpackedFolder(containing: pending.fileURL).map { [$0] } ?? [], keepingThoseUsedBy: pendingImports)
     }
 
+    private func recomputeStatementMonths(for accountIDs: Set<UUID>) {
+        for accountID in accountIDs {
+            guard let idx = library.accounts.firstIndex(where: { $0.id == accountID }) else { continue }
+            var months: Set<String> = []
+            for entry in library.entries where entry.accountID == accountID && entry.date.count >= 7 {
+                months.insert(String(entry.date.prefix(7)))
+            }
+            for src in library.sources ?? [] where src.accountID == accountID {
+                if let s = src.periodStart, s.count >= 7 { months.insert(String(s.prefix(7))) }
+                if let e = src.periodEnd, e.count >= 7 { months.insert(String(e.prefix(7))) }
+                if let f = src.firstDate, f.count >= 7 { months.insert(String(f.prefix(7))) }
+                if let l = src.lastDate, l.count >= 7 { months.insert(String(l.prefix(7))) }
+            }
+            library.accounts[idx].statementMonths = months.isEmpty ? nil : months
+        }
+    }
+
     func undoLastImport() {
         guard let last = lastImport else { return }
         lastImport = nil
+        let affectedAccounts = Set(library.entries.filter { last.entries.contains($0.id) }.map(\.accountID))
+            .union((library.sources ?? []).filter { last.hashes.contains($0.id) }.compactMap(\.accountID))
         library.entries.removeAll { last.entries.contains($0.id) }
         library.accounts.removeAll { id in last.accounts.contains(id.id) && !library.entries.contains { $0.accountID == id.id } }
         library.importedHashes.subtract(last.hashes)
         forgetSources { last.hashes.contains($0.id) }
+        recomputeStatementMonths(for: affectedAccounts)
         // He took it back out: don't quietly add it again from Downloads.
         library.dismissedDownloads.formUnion(last.hashes)
         pruneUnusedPlaces()
         withAnimation(.snappy) { changed() }
+        if !orders.items.isEmpty { Task { await rematchOrders() } }
         showToast("Removed. Nothing from that file was kept.", symbol: "arrow.uturn.backward.circle.fill")
         refreshDownloads()
     }
@@ -379,11 +423,14 @@ extension BudgetStore {
            !library.entries.contains(where: { $0.accountID == account.id }), !(library.sources ?? []).contains(where: { $0.accountID == account.id }) {
             library.accounts.removeAll { $0.id == account.id }
             what = account.name
+        } else if let aid = source.accountID {
+            recomputeStatementMonths(for: [aid])
         }
         if lastImport?.hashes.contains(id) == true { lastImport = nil }
         if statementFocus?.sourceID == id { statementFocus = nil }
         pruneUnusedPlaces()
         withAnimation(.snappy) { changed() }
+        if !orders.items.isEmpty { Task { await rematchOrders() } }
         showToast("Removed \(what)\(removed > 0 ? " and \(removed == 1 ? "its charge" : "its \(removed) charges")" : "").", symbol: "trash.fill")
         refreshDownloads()
     }
@@ -406,9 +453,16 @@ extension BudgetStore {
                    let last = DateParsing.parse(list[list.count - 1], format: "yyyy-MM-dd") { ranges[id] = (first, last) }
             }
             let cards = library.accounts.filter { $0.signature.hasPrefix("pdf:") && Self.issuer(in: $0.name) != nil && !$0.name.contains("Checking") && !$0.name.contains("Savings") }
+            var monthCounts: [UUID: Int] = [:]
+            for (id, list) in dates { monthCounts[id] = Set(list.map { String($0.prefix(7)) }).count }
             var pair: (old: Account, new: Account)?
             search: for older in cards {
-                for newer in cards where newer.id != older.id && Self.issuer(in: newer.name) == Self.issuer(in: older.name) {
+                for newer in cards where newer.id != older.id && older.apart == newer.apart && Self.issuer(in: newer.name) == Self.issuer(in: older.name) {
+                    // Never join two cards known to be different products (e.g. Chase Sapphire vs Chase Freedom).
+                    if let p1 = older.product, let p2 = newer.product, p1 != p2 { continue }
+                    // Require at least 2 distinct months on one of the cards so importing 1 month each of two
+                    // distinct cards (e.g. Oct for Card A, Nov for Card B) doesn't permanently merge them.
+                    guard max(monthCounts[older.id] ?? 0, monthCounts[newer.id] ?? 0) >= 2 else { continue }
                     guard let a = ranges[older.id], let b = ranges[newer.id], a.first < b.first else { continue }
                     // The old one's last charge and the new one's first are within a few weeks of each other,
                     // and the two barely overlap (charges posted around the changeover).
@@ -431,7 +485,8 @@ extension BudgetStore {
     /// months of the same run. It happens when a bank is renamed or bought (the number carries
     /// over), or when an old statement was filed under another bank it happened to mention.
     /// They become one account, under the name of whichever has the newest statement.
-    func joinSplitBankAccounts() {
+    @discardableResult
+    func joinSplitBankAccounts() -> Bool {
         var joined = false
         let isBank = { (a: Account) in a.signature.hasPrefix("pdf:") && (a.name.contains("Checking") || a.name.contains("Savings")) }
         let digits = { (a: Account) in a.signature.components(separatedBy: ":").last ?? "" }
@@ -446,7 +501,7 @@ extension BudgetStore {
             let banks = library.accounts.filter { isBank($0) && digits($0).count >= 4 && months[$0.id] != nil }
             var pair: (old: Account, new: Account)?
             search: for a in banks {
-                for b in banks where a.id != b.id && digits(a) == digits(b) && kind(a) == kind(b) && (newest[a.id] ?? "") < (newest[b.id] ?? "") {
+                for b in banks where a.id != b.id && a.apart == b.apart && digits(a) == digits(b) && kind(a) == kind(b) && (newest[a.id] ?? "") < (newest[b.id] ?? "") {
                     guard let ma = months[a.id], let mb = months[b.id], let firstA = ma.min(), let lastA = ma.max(),
                           let firstB = mb.min(), let lastB = mb.max() else { continue }
                     // Two real accounts would each have a statement for the same months. One account split in
@@ -465,6 +520,7 @@ extension BudgetStore {
             joined = true
         }
         if joined { changed() }
+        return joined
     }
 
     /// Finds the account a file belongs to, or makes one. Never asks.
@@ -538,23 +594,46 @@ extension BudgetStore {
         guard let a = library.accounts.firstIndex(where: { $0.id == accountID }) else { return [] }
         let kept = Set((library.sources ?? []).map(\.id)).union(source.map { [$0] } ?? [])
         // What the account already holds, by day and amount. A line counts as already there if the
-        // text matches exactly, or closely: the same charge reads "AMAZON MKTPL*AB12" in a CSV and
-        // "AMAZON MKTPL*AB12 SEATTLE WA" in the PDF of the same statement.
-        struct Held { let index: Int; let exact: String; let loose: String; var used = false }
+        // text matches exactly, or if one description is a prefix/substring of the other (CSV vs PDF:
+        // "AMAZON MKTPL*AB12" vs "AMAZON MKTPL*AB12 SEATTLE WA", or "UBER" vs "UBER TRIP SF CA").
+        // Avoid matching solely on a short 10-char prefix, which collides on boilerplate like "ZELLE PAYMENT TO ALICE" vs "... BOB".
+        struct Held { let index: Int; let exact: String; let loose: String; let words: [String]; var used = false }
         let loose = { (d: String) in String(d.uppercased().filter { $0.isLetter || $0.isNumber }) }
+        let significantWords = { (d: String) -> [String] in
+            let boilerplate: Set<String> = ["PURCHASE", "AUTHORIZED", "ON", "DEBIT", "CARD", "POS", "ZELLE", "PAYMENT", "TO", "FROM",
+                                            "ONLINE", "TRANSFER", "ACH", "WEB", "ID", "CHECKCARD", "RECURRING", "THE", "INC", "LLC"]
+            return d.uppercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+                .filter { $0.count >= 3 && !boilerplate.contains($0) && !$0.allSatisfy(\.isNumber) }
+        }
         var held: [String: [Held]] = [:]
         for (i, e) in library.entries.enumerated() where e.accountID == accountID {
-            held["\(e.date)|\(String(format: "%.2f", e.amount))", default: []].append(Held(index: i, exact: e.description.uppercased(), loose: loose(e.description)))
+            held["\(e.date)|\(String(format: "%.2f", e.amount))", default: []].append(
+                Held(index: i, exact: e.description.uppercased(), loose: loose(e.description), words: significantWords(e.description)))
         }
         func alreadyHeld(_ entry: LedgerEntry) -> Int? {
             let bucket = "\(entry.date)|\(String(format: "%.2f", entry.amount))"
             guard var list = held[bucket] else { return nil }
-            let exact = entry.description.uppercased(), mine = loose(entry.description)
+            let exact = entry.description.uppercased(), mine = loose(entry.description), myWords = significantWords(entry.description)
             let index = list.firstIndex { !$0.used && $0.exact == exact }
                 ?? list.firstIndex { other in
-                    guard !other.used, mine.count >= 6, other.loose.count >= 6 else { return false }
-                    return other.loose.hasPrefix(mine.prefix(10)) || mine.hasPrefix(other.loose.prefix(10))
-                        || other.loose.contains(mine) || mine.contains(other.loose)
+                    guard !other.used else { return false }
+                    // Full containment when the shorter side is at least 3 chars (handles short names like "UBER" in "UBER TRIP SF").
+                    let shorter = min(mine.count, other.loose.count)
+                    if shorter >= 3, (other.loose.contains(mine) || mine.contains(other.loose)) {
+                        // Guard against matching a short boilerplate word inside an unrelated description: require word-level agreement when both have significant words.
+                        if !myWords.isEmpty, !other.words.isEmpty {
+                            let overlap = Set(myWords).intersection(other.words)
+                            return !overlap.isEmpty
+                        }
+                        return true
+                    }
+                    // Otherwise require meaningful (non-boilerplate) word overlap so "ZELLE PAYMENT TO ALICE" never collides with "ZELLE PAYMENT TO BOB".
+                    if !myWords.isEmpty, !other.words.isEmpty {
+                        let a = Set(myWords), b = Set(other.words)
+                        let common = a.intersection(b)
+                        return !common.isEmpty && common.count == min(a.count, b.count)
+                    }
+                    return false
                 }
             guard let index else { return nil }
             list[index].used = true
@@ -638,15 +717,17 @@ extension BudgetStore {
     func sourceURL(_ source: SourceFile) -> URL { paths.statementFile(source) }
     /// Charges that came into the app before originals were kept, and have nothing to show yet.
     var chargesWithoutOriginal: Int {
-        let all = library.sources ?? []
-        let kept = Set(all.map(\.id))
-        // A charge not tied to one file still counts as covered when a kept statement of its account spans its day.
-        var spans: [UUID: [(String, String)]] = [:]
-        for s in all { if let a = s.accountID, let f = s.firstDate, let l = s.lastDate { spans[a, default: []].append((f, l)) } }
-        return library.entries.filter { e in
-            if let id = e.sourceID, kept.contains(id) { return false }
-            return !(spans[e.accountID] ?? []).contains { $0.0 <= e.date && e.date <= $0.1 }
-        }.count
+        cached("charges-without-original") {
+            let all = library.sources ?? []
+            let kept = Set(all.map(\.id))
+            // A charge not tied to one file still counts as covered when a kept statement of its account spans its day.
+            var spans: [UUID: [(String, String)]] = [:]
+            for s in all { if let a = s.accountID, let f = s.firstDate, let l = s.lastDate { spans[a, default: []].append((f, l)) } }
+            return library.entries.filter { e in
+                if let id = e.sourceID, kept.contains(id) { return false }
+                return !(spans[e.accountID] ?? []).contains { $0.0 <= e.date && e.date <= $0.1 }
+            }.count
+        }
     }
     func entry(_ id: UUID) -> LedgerEntry? { library.entries.first { $0.id == id } }
     func entries(in source: SourceFile) -> [LedgerEntry] { cachedEntries(in: source) }

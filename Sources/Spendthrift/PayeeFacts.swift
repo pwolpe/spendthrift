@@ -26,12 +26,13 @@ enum PayeeFacts {
 
         // This twelve months against the twelve before (same net basis as above).
         let before = Calendar.current.date(byAdding: .month, value: -24, to: asOf) ?? asOf
-        let now = spending.filter { $0.date > from }.reduce(0) { $0 + $1.amount }
+        let recentLines = spending.filter { $0.date > from }
+        let now = recentLines.reduce(0) { $0 + $1.amount }
         let then = spending.filter { $0.date > before && $0.date <= from }.reduce(0) { $0 + $1.amount }
         if then >= 100, now >= 100, abs(now - then) >= max(100, then * 0.25) {
             out.append(now > then ? "\(money(now)) in the last twelve months, up from \(money(then)) the twelve before."
                                   : "\(money(now)) in the last twelve months, down from \(money(then)) the twelve before.")
-        } else if then >= 100, now < 1 {
+        } else if then >= 100, recentLines.isEmpty {
             out.append("Nothing in the last twelve months; \(money(then)) the twelve before.")
         }
 
@@ -60,5 +61,112 @@ enum PayeeFacts {
         let s = values.sorted()
         guard !s.isEmpty else { return 0 }
         return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
+    }
+}
+
+/// A brief, grounded dossier about one payee: facts compiled purely from the app's sums,
+/// a deterministic offline summary, and the system prompt for an optional AI write-up.
+enum PayeeDossier {
+    struct Payload: Hashable {
+        let basis: String
+        let facts: [String]
+        let fallback: String
+    }
+
+    static let system = """
+        You are the voice of Spendthrift, a personal money app. You are given exact facts the app worked out about \
+        one payee in a household's spending history. Write a candid, perceptive two-sentence dossier (at most 45 words) \
+        that captures the real story of this payee: habit vs occasional splurge, whether prices or frequency are rising, \
+        refund habits, or how it fits into their trips or orders.
+        Use ONLY the figures given. Copy every dollar amount and percentage verbatim; never round, add, subtract or invent \
+        any number. Speak to the person as "you". Dry, warm, plain English. No lists, no headings, no exclamation marks.
+        """
+
+    static func build(name: String, charges: [Transaction], all: [Transaction],
+                      trips: [(name: String, total: Double, during: Bool)],
+                      recurring: RecurringEngine.Recurring?,
+                      paidWith: [(label: String, share: Double)],
+                      topItems: [(name: String, count: Int)],
+                      note: String?, asOf: Date) -> Payload {
+        let money = { (v: Double) in Money.format(v, cents: false) }
+        let totalNet = charges.reduce(0) { $0 + $1.amount }
+        let received = totalNet < 0
+        let bought = charges.filter { $0.amount > 0 }
+        let gross = bought.reduce(0) { $0 + $1.amount }
+        let refunded = received ? 0 : max(0, gross - totalNet)
+        let visits = refunded > 0.005 ? bought.count : charges.count
+        let ordered = charges.sorted { $0.date < $1.date }
+        let first = ordered.first?.date ?? asOf
+        let last = ordered.last?.date ?? asOf
+        let category = bought.last?.category ?? charges.last?.category ?? .other
+        let df = Date.FormatStyle.dateTime.month(.abbreviated).year()
+
+        var facts: [String] = [
+            "Payee: \(name) (\(category.displayName)).",
+            received
+                ? "Received \(money(-totalNet)) across \(visits) deposits from \(first.formatted(df)) to \(last.formatted(df))."
+                : "Spent \(money(totalNet)) net across \(visits) visits from \(first.formatted(df)) to \(last.formatted(df)), typical charge \(Money.format(gross / Double(max(visits, 1))))."
+        ]
+        if refunded > 0.5, gross > 0.5 {
+            let pct = Int((refunded / gross * 100).rounded())
+            facts.append("Refunds: \(money(refunded)) returned out of \(money(gross)) charged (\(pct)%).")
+        }
+        let factLines = PayeeFacts.lines(for: charges, among: all, asOf: asOf)
+        facts.append(contentsOf: factLines)
+        if !bought.isEmpty {
+            let sketch = PayeeSketch.line(days: bought.map(\.date), trips: Array(repeating: nil, count: bought.count), asOf: asOf)
+            if let sketch { facts.append("Rhythm: \(sketch).") }
+        }
+        if let recurring {
+            var line = recurring.isActive
+                ? "Repeats \(recurring.cadence.every) at \(Money.format(recurring.amount)) (\(money(recurring.yearly)) a year)."
+                : "Used to repeat \(recurring.cadence.every) at \(Money.format(recurring.amount)) but stopped after \(recurring.last.formatted(df))."
+            if recurring.creep > 0 {
+                line += " Price crept up \(Money.format(recurring.creep)) (\(money(recurring.extraPerYear)) more a year)."
+            }
+            facts.append(line)
+        }
+        if !paidWith.isEmpty {
+            let split = paidWith.prefix(3).map { "\($0.label) \(Int(($0.share * 100).rounded()))%" }.joined(separator: ", ")
+            facts.append("Paid with: \(split).")
+        }
+        if !trips.isEmpty {
+            let names = trips.prefix(3).map { "\($0.name) (\(money($0.total)))" }.joined(separator: ", ")
+            facts.append("Appeared on \(trips.count == 1 ? "1 trip" : "\(trips.count) trips"): \(names).")
+        }
+        if !topItems.isEmpty {
+            let items = topItems.prefix(4).map { $0.count > 1 ? "\($0.name) (\($0.count)x)" : $0.name }.joined(separator: ", ")
+            facts.append("Most ordered items here: \(items).")
+        }
+        if let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            facts.append("Note the person wrote (context only, take no dollar amounts from this): \(Redactor.scrub(String(note.prefix(160)))).")
+        }
+
+        // Deterministic offline fallback built strictly from the exact figures above.
+        var fallbackParts: [String] = []
+        if let firstFact = factLines.first {
+            fallbackParts.append(firstFact)
+        } else if received {
+            fallbackParts.append("\(name) has paid you \(money(-totalNet)) across \(visits) deposits since \(first.formatted(df)).")
+        } else {
+            fallbackParts.append("\(money(totalNet)) across \(visits) \(visits == 1 ? "visit" : "visits") since \(first.formatted(df)), averaging \(Money.format(gross / Double(max(visits, 1)))) a visit.")
+        }
+        if let recurring, recurring.isActive {
+            if recurring.creep > 0 {
+                fallbackParts.append("It repeats \(recurring.cadence.every) and has crept up by \(Money.format(recurring.creep)) (\(money(recurring.extraPerYear)) more a year).")
+            } else {
+                fallbackParts.append("It repeats \(recurring.cadence.every) at \(Money.format(recurring.amount)), about \(money(recurring.yearly)) a year.")
+            }
+        } else if refunded > 0.5, gross > 0.5, Int((refunded / gross * 100).rounded()) >= 15 {
+            let pct = Int((refunded / gross * 100).rounded())
+            fallbackParts.append("About \(pct)% of what you charged here (\(money(refunded))) came back as refunds.")
+        } else if factLines.count >= 2 {
+            fallbackParts.append(factLines[1])
+        } else if !trips.isEmpty {
+            fallbackParts.append("It showed up on \(trips.count == 1 ? trips[0].name : "\(trips.count) trips").")
+        }
+
+        let basis = BudgetStore.basis(of: facts + ["dossier:v1"])
+        return Payload(basis: basis, facts: facts, fallback: fallbackParts.joined(separator: " "))
     }
 }

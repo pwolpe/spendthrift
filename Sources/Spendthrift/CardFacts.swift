@@ -108,9 +108,17 @@ enum CardEngine {
         var verdict: Verdict { feesPaid < 0.5 ? .noFee : creditsBack >= feesPaid ? .paysItsWay : .costs(feesPaid - creditsBack) }
 
         static func == (a: Card, b: Card) -> Bool {
-            a.id == b.id && a.name == b.name && a.findings == b.findings && a.spent == b.spent
+            a.id == b.id && a.name == b.name && a.first == b.first && a.last == b.last
+                && a.findings == b.findings && a.spent == b.spent
                 && a.creditsBack == b.creditsBack && a.feesPaid == b.feesPaid && a.interest == b.interest
-                && a.charges == b.charges && a.fees == b.fees && a.benefits == b.benefits && a.years == b.years
+                && a.charges == b.charges && a.share == b.share
+                && a.fees == b.fees && a.benefits == b.benefits && a.years == b.years
+                && a.nextFee?.date == b.nextFee?.date && a.nextFee?.amount == b.nextFee?.amount
+                && a.purchaseIDs == b.purchaseIDs && a.interestIDs == b.interestIDs
+                && a.categories.count == b.categories.count
+                && zip(a.categories, b.categories).allSatisfy { $0.category == $1.category && $0.total == $1.total }
+                && a.payees.count == b.payees.count
+                && zip(a.payees, b.payees).allSatisfy { $0.name == $1.name && $0.category == $1.category && $0.total == $1.total && $0.count == $1.count }
         }
         func hash(into hasher: inout Hasher) { hasher.combine(id) }
     }
@@ -130,6 +138,7 @@ enum CardEngine {
     /// (a refund, a payment, a fraud reversal). "Platinum Lululemon Credit LULULEMON FLATIRON"
     /// gives "Platinum Lululemon Credit".
     static func benefitName(_ description: String) -> String? {
+        guard description.range(of: "credit", options: .caseInsensitive) != nil else { return nil }
         let words = description.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         guard let at = words.firstIndex(where: { $0.lowercased().trimmingCharacters(in: .punctuationCharacters) == "credit" }), (1...4).contains(at) else { return nil }
         let lead = words[..<at]
@@ -225,10 +234,11 @@ enum CardEngine {
 
         var built = cards.compactMap { card -> Card? in
             guard let lines = byAccount[card.id], let first = lines.first?.date, let last = lines.last?.date else { return nil }
-            var fees: [Fee] = [], years: [Int: Year] = [:], credits: [String: [Transaction]] = [:]
+            var fees: [Fee] = [], feeReversals: [(date: Date, amount: Double)] = []
+            var years: [Int: Year] = [:], credits: [String: [Transaction]] = [:]
             var purchases: [Transaction] = [], interest: [Transaction] = []
             for t in lines {
-                let year = calendar.component(.year, from: t.date)
+                let year = t.month.year
                 if t.amount > 0 {
                     let fee = annualFee(t.description)
                     if fee.isFee {
@@ -242,40 +252,72 @@ enum CardEngine {
                         years[year, default: Year(year: year)].spent += t.amount
                         years[year, default: Year(year: year)].charges += 1
                     }
-                } else if t.amount < 0, !t.isTransfer, let name = benefitName(t.description) {
-                    credits[name.lowercased(), default: []].append(t)
-                    years[year, default: Year(year: year)].credits += -t.amount
+                } else if t.amount < 0, !t.isTransfer {
+                    if annualFee(t.description).isFee {
+                        feeReversals.append((t.date, -t.amount))
+                        years[year, default: Year(year: year)].fees = max(0, years[year, default: Year(year: year)].fees + t.amount)
+                    } else if let name = benefitName(t.description) {
+                        credits[name.lowercased(), default: []].append(t)
+                        years[year, default: Year(year: year)].credits += -t.amount
+                    } else if t.category == .fees {
+                        interest.append(t)
+                        years[year, default: Year(year: year)].interest += t.amount
+                    } else {
+                        // Merchant refund or return: nets down card spending, categories, and payees.
+                        purchases.append(t)
+                        years[year, default: Year(year: year)].spent += t.amount
+                    }
+                }
+            }
+            // Cancel annual fees that were reversed/waived within ~90 days.
+            for rev in feeReversals {
+                if let idx = fees.lastIndex(where: { abs($0.amount - rev.amount) < 0.01 && abs(calendar.dateComponents([.day], from: $0.date, to: rev.date).day ?? 999) <= 95 }) {
+                    fees.remove(at: idx)
                 }
             }
 
             let benefits = credits.map { key, lines in benefit(key: key, lines: lines, card: card.id, byPayee: byPayee, asOf: asOf) }
                 .sorted { ($0.ended ? 0 : 1, $0.total, $1.name) > ($1.ended ? 0 : 1, $1.total, $0.name) }
 
-            // The card's own fee is the largest of the last year or so; smaller ones beside it are for extra cards.
+            // The card's own fee is the largest in its most recent renewal cycle (within 60 days of the latest fee),
+            // so smaller authorized-user fees beside it are ignored without letting an older higher fee override a downgrade.
             let lately = fees.filter { $0.date > (calendar.date(byAdding: .month, value: -14, to: asOf) ?? asOf) }
             var nextFee: (date: Date, amount: Double)?
-            if let main = lately.max(by: { ($0.amount, $0.date) < ($1.amount, $1.date) }), let due = calendar.date(byAdding: .year, value: 1, to: main.date) { nextFee = (due, main.amount) }
+            if let latestFeeDate = lately.map(\.date).max() {
+                let cycleCutoff = calendar.date(byAdding: .day, value: -60, to: latestFeeDate) ?? latestFeeDate
+                let latestCycle = lately.filter { $0.date >= cycleCutoff }
+                if let main = latestCycle.max(by: { ($0.amount, $0.date) < ($1.amount, $1.date) }),
+                   let due = calendar.date(byAdding: .year, value: 1, to: main.date) { nextFee = (due, main.amount) }
+            }
 
             let recent = purchases.filter { $0.date > yearAgo }
-            let byCategory = Dictionary(grouping: recent, by: \.category).map { (category: $0.key, total: $0.value.reduce(0) { $0 + $1.amount }) }
+            let byCategory = Dictionary(grouping: recent, by: \.category)
+                .map { (category: $0.key, total: $0.value.reduce(0) { $0 + $1.amount }) }
+                .filter { $0.total > 0.005 }
                 .sorted { ($0.total, $1.category.rawValue) > ($1.total, $0.category.rawValue) }
-            let payees = Dictionary(grouping: recent, by: \.merchant).map { name, list in
-                (name: name, category: list.last!.category, total: list.reduce(0) { $0 + $1.amount }, count: list.count)
-            }.sorted { ($0.total, $1.name) > ($1.total, $0.name) }
+            let byPayeeGroups = Dictionary(grouping: recent, by: \.merchant)
+            var payees: [(name: String, category: Category, total: Double, count: Int)] = []
+            for (name, list) in byPayeeGroups {
+                let total = list.reduce(0.0) { $0 + $1.amount }
+                guard total > 0.005, let lastCat = list.last?.category else { continue }
+                let count = list.reduce(0) { $0 + ($1.amount > 0 ? 1 : 0) }
+                payees.append((name: name, category: lastCat, total: total, count: count))
+            }
+            payees.sort { ($0.total, $1.name) > ($1.total, $0.name) }
 
             var made = Card(id: card.id, name: card.name, first: first, last: last, fees: fees, nextFee: nextFee, benefits: benefits,
                             years: years.values.sorted { $0.year < $1.year }, categories: byCategory, payees: Array(payees.prefix(8)),
                             purchaseIDs: Set(recent.map(\.id)), interestIDs: Set(interest.filter { $0.date > yearAgo }.map(\.id)), findings: [])
             made.spent = recent.reduce(0) { $0 + $1.amount }
-            made.charges = recent.count
+            made.charges = recent.filter { $0.amount > 0 }.count
             made.feesPaid = fees.filter { $0.date > yearAgo }.reduce(0) { $0 + $1.amount }
             made.creditsBack = credits.values.joined().filter { $0.date > yearAgo }.reduce(0) { $0 - $1.amount }
-            made.interest = interest.filter { $0.date > yearAgo }.reduce(0) { $0 + $1.amount }
+            made.interest = max(0, interest.filter { $0.date > yearAgo }.reduce(0) { $0 + $1.amount })
             return made
         }
-        let everything = built.reduce(0) { $0 + $1.spent }
+        let everything = built.reduce(0) { $0 + max(0, $1.spent) }
         for i in built.indices {
-            built[i].share = everything > 0 ? built[i].spent / everything : 0
+            built[i].share = everything > 0 && built[i].spent > 0 ? built[i].spent / everything : 0
             built[i].findings = findings(for: built[i], among: built.count, names: names, asOf: asOf)
         }
         // The cards doing the most first.
@@ -409,5 +451,138 @@ enum CardEngine {
                                  charges: card.purchaseIDs, chargesTitle: "Bought on \(card.name), last 12 months", weight: 10))
         }
         return found.sorted { ($0.weight, $1.id) > ($1.weight, $0.id) }
+    }
+}
+
+/// Honest, grounded briefs for a single credit card or the whole wallet: every number computed in code,
+/// complete offline fallback, and tight prompts for optional AI wording.
+enum CardBrief {
+    struct Payload: Hashable {
+        let basis: String
+        let facts: [String]
+        let fallback: String
+    }
+
+    static let cardSystem = """
+        You are the voice of Spendthrift, a personal money app. You are given exact twelve-month figures read from \
+        one credit card's statements. Write a candid, plain two-sentence verdict (at most 45 words): whether the card \
+        pays its way on statement credits alone, what it is actually used for, and the single most useful action \
+        (a waiting credit, wrong-card purchase, rising fee, or quiet card) if the facts show one.
+        Use ONLY the figures given. Copy every dollar amount and percentage verbatim; never round, add, subtract or \
+        invent numbers. Do not guess points or lounge value. Speak to the person as "you". Dry, warm, plain English. \
+        No lists, no headings, no exclamation marks.
+        """
+
+    static let walletSystem = """
+        You are the voice of Spendthrift, a personal money app. You are given exact twelve-month totals across all \
+        of a household's credit cards. Write a candid, plain two-sentence overview of the wallet (at most 48 words): \
+        total fees against statement credits back, which card does the heavy lifting, and the single biggest card \
+        worth a second look right now.
+        Use ONLY the figures given. Copy every dollar amount and percentage verbatim; never round, add, subtract or \
+        invent numbers. Speak to the person as "you". Dry, warm, plain English. No lists, no headings, no exclamation marks.
+        """
+
+    static func card(_ card: CardEngine.Card, title: String) -> Payload {
+        let money = { (v: Double) in Money.format(v, cents: false) }
+        var facts: [String] = [
+            "Card: \(title).",
+            "Last 12 months: \(money(card.spent)) carried across \(card.charges) charges (\(Int((card.share * 100).rounded()))% of all card spending).",
+            "Annual fees paid in the last 12 months: \(money(card.feesPaid)). Statement credits received: \(money(card.creditsBack))."
+        ]
+        if card.feesPaid > 0.5 {
+            let net = card.creditsBack - card.feesPaid
+            facts.append(net >= 0
+                ? "Verdict on statement credits alone: pays its way, \(money(net)) ahead."
+                : "Verdict on statement credits alone: \(money(-net)) short of covering its fee.")
+        } else {
+            facts.append("No annual fee charged in the last 12 months.")
+        }
+        if card.interest > 1 { facts.append("Interest and other fees paid: \(money(card.interest)).") }
+        if let next = card.nextFee {
+            facts.append("Next annual fee expected around \(next.date.formatted(.dateTime.month(.wide).year())) (\(money(next.amount))).")
+        }
+        let topCats = card.categories.prefix(3).map { "\($0.category.displayName) \(money($0.total))" }
+        if !topCats.isEmpty { facts.append("Top categories: \(topCats.joined(separator: ", ")).") }
+        let topPayees = card.payees.prefix(3).map { "\($0.name) \(money($0.total))" }
+        if !topPayees.isEmpty { facts.append("Top payees: \(topPayees.joined(separator: ", ")).") }
+        for finding in card.findings.prefix(3) {
+            facts.append("Finding: \(finding.text)")
+        }
+
+        // Offline fallback: crisp, specific, zero fluff.
+        var fallbackParts: [String] = []
+        if card.feesPaid > 0.5 {
+            let net = card.creditsBack - card.feesPaid
+            fallbackParts.append(net >= 0
+                ? "\(title) paid for itself in the last twelve months: \(money(card.creditsBack)) in credits against \(money(card.feesPaid)) in fees (\(money(net)) ahead)."
+                : "\(title) charged \(money(card.feesPaid)) in fees against \(money(card.creditsBack)) in credits over the last twelve months (\(money(-net)) short on statement credits alone).")
+        } else {
+            fallbackParts.append("\(title) carried \(money(card.spent)) across \(card.charges) charges in the last twelve months with no annual fee.")
+        }
+        if let actionable = card.findings.first(where: { [.waiting, .wrongCard, .interest, .quiet, .feeDue].contains($0.kind) }) {
+            fallbackParts.append(actionable.text)
+        } else if let top = card.categories.first {
+            fallbackParts.append("Most of its spending went to \(top.category.displayName.lowercased()) (\(money(top.total))).")
+        }
+
+        let basis = BudgetStore.basis(of: facts + ["card-brief:v1"])
+        return Payload(basis: basis, facts: facts, fallback: fallbackParts.joined(separator: " "))
+    }
+
+    static func wallet(_ cards: [CardEngine.Card], titles: [UUID: String]) -> Payload {
+        let money = { (v: Double) in Money.format(v, cents: false) }
+        let fees = cards.reduce(0) { $0 + $1.feesPaid }
+        let back = cards.reduce(0) { $0 + $1.creditsBack }
+        let spent = cards.reduce(0) { $0 + $1.spent }
+        let interest = cards.reduce(0) { $0 + $1.interest }
+        var facts: [String] = [
+            "Wallet: \(cards.count) credit cards.",
+            "Last 12 months combined: \(money(spent)) put on cards, \(money(fees)) in annual fees, \(money(back)) back in statement credits.",
+            back >= fees
+                ? "Across all cards, statement credits beat annual fees by \(money(back - fees))."
+                : "Across all cards, annual fees exceed statement credits by \(money(fees - back))."
+        ]
+        if interest > 1 { facts.append("Total card interest and other fees: \(money(interest)).") }
+        let sortedBySpend = cards.sorted { $0.spent > $1.spent }
+        if let workhorse = sortedBySpend.first, workhorse.spent > 0.5 {
+            let name = titles[workhorse.id] ?? workhorse.name
+            facts.append("Heaviest card: \(name) carried \(money(workhorse.spent)) (\(Int((workhorse.share * 100).rounded()))% of card spend).")
+        }
+        for c in cards {
+            let name = titles[c.id] ?? c.name
+            let verdict: String = switch c.verdict {
+            case .noFee: "no fee"
+            case .paysItsWay: "ahead by \(money(c.creditsBack - c.feesPaid))"
+            case .costs(let gap): "short by \(money(gap))"
+            }
+            facts.append("\(name): \(money(c.spent)) spent, \(money(c.feesPaid)) fees, \(money(c.creditsBack)) credits (\(verdict)).")
+        }
+        let urgent = cards.flatMap { c in
+            c.findings.filter { [.waiting, .wrongCard, .interest, .quiet].contains($0.kind) }.map { (card: c, finding: $0) }
+        }.sorted { $0.finding.weight > $1.finding.weight }
+        if let top = urgent.first {
+            let name = titles[top.card.id] ?? top.card.name
+            facts.append("Most urgent item: \(name) — \(top.finding.text)")
+        }
+
+        // Offline fallback
+        var fallbackParts: [String] = []
+        if fees > 0.5 {
+            fallbackParts.append(back >= fees
+                ? "Across \(cards.count) cards, statement credits (\(money(back))) covered all \(money(fees)) in annual fees with \(money(back - fees)) to spare."
+                : "Across \(cards.count) cards, annual fees came to \(money(fees)) with \(money(back)) back in statement credits (\(money(fees - back)) short).")
+        } else {
+            fallbackParts.append("You put \(money(spent)) across \(cards.count) cards in the last twelve months with no annual fees.")
+        }
+        if let top = urgent.first {
+            let name = titles[top.card.id] ?? top.card.name
+            fallbackParts.append("\(name): \(top.finding.text)")
+        } else if let workhorse = sortedBySpend.first, workhorse.spent > 0.5 {
+            let name = titles[workhorse.id] ?? workhorse.name
+            fallbackParts.append("\(name) carried \(Int((workhorse.share * 100).rounded()))% of all card spending (\(money(workhorse.spent))).")
+        }
+
+        let basis = BudgetStore.basis(of: facts + ["wallet-brief:v1"])
+        return Payload(basis: basis, facts: facts, fallback: fallbackParts.joined(separator: " "))
     }
 }

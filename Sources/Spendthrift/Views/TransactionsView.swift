@@ -56,7 +56,14 @@ struct TransactionsView: View {
         }
         .toolbar {
             ToolbarItem {
-                Button { showInspector.toggle() } label: { Label("Details", systemImage: "sidebar.trailing") }
+                Button {
+                    if showInspector && !store.showsAsk {
+                        showInspector = false
+                    } else {
+                        if store.showsAsk { withAnimation(.snappy(duration: 0.25)) { store.showsAsk = false } }
+                        showInspector = true
+                    }
+                } label: { Label("Details", systemImage: "sidebar.trailing") }
                     .help("Show or hide details")
             }
         }
@@ -236,6 +243,7 @@ struct TransactionInspector: View {
     var scrolls = true
     @State private var name = ""
     @State private var note = ""
+    @State private var loadedID: UUID?
     @State private var mailProvider = MailSearch.provider
     @State private var separating = false
 
@@ -440,16 +448,18 @@ struct TransactionInspector: View {
             }
             .padding(18)
         }
-        .onAppear { name = transaction.merchant; note = transaction.note ?? "" }
+        .onAppear { loadedID = transaction.id; name = transaction.merchant; note = transaction.note ?? "" }
         // Leaving a charge saves what was typed about it, whether or not Return was pressed.
-        .onChange(of: transaction.id) { old, _ in
-            store.setNote(note, for: old)
+        // Track `loadedID` so an outer `.onChange(of: transaction.note)` never clobbers `note` before saving `old`.
+        .onChange(of: transaction.id) { old, new in
+            if loadedID == old { store.setNote(note, for: old) }
+            loadedID = new
             separating = false
             name = transaction.merchant; note = transaction.note ?? ""
         }
-        .onDisappear { store.setNote(note, for: transaction.id) }
-        .onChange(of: transaction.merchant) { name = transaction.merchant }
-        .onChange(of: transaction.note) { note = transaction.note ?? "" }
+        .onDisappear { if loadedID == transaction.id { store.setNote(note, for: transaction.id) } }
+        .onChange(of: transaction.merchant) { if loadedID == transaction.id { name = transaction.merchant } }
+        .onChange(of: transaction.note) { if loadedID == transaction.id { note = transaction.note ?? "" } }
     }
 
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

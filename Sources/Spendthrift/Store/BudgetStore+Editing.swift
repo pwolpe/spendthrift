@@ -9,14 +9,15 @@ extension BudgetStore {
         let chosen = transactions.filter { ids.contains($0.id) }
         guard !chosen.isEmpty else { return }
         if wholePlace {
-            let keys = Set(chosen.map(\.merchantKey))
+            let chosenNames = Set(chosen.map(\.merchant))
+            let keys = Set(chosen.map(\.merchantKey)).union(library.merchants.filter { chosenNames.contains($0.value.name) }.keys)
             for key in keys {
                 library.merchants[key]?.category = category
                 library.merchants[key]?.source = .user
                 library.merchants[key]?.confirmed = true
             }
             for i in library.entries.indices where keys.contains(library.entries[i].merchantKey) { library.entries[i].override = nil }
-            let name = keys.count == 1 ? chosen[0].merchant : "\(keys.count) payees"
+            let name = chosenNames.count == 1 ? chosen[0].merchant : "\(chosenNames.count) payees"
             showToast("\(name) is now \(category.displayName), every time.", symbol: category.symbol)
             learnFromCorrection()
         } else {
@@ -99,21 +100,26 @@ extension BudgetStore {
     /// a category if none fits), gives it a name that says what it is, and keeps the words as a note.
     /// Returns false if it couldn't be worked out, so the caller can fall back to the category menu.
     @discardableResult
-    func explain(_ key: String, said text: String) async -> Bool {
+    func explain(_ key: String, said text: String, stampAllCharges: Bool = true) async -> Bool {
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !said.isEmpty, let info = library.merchants[key], !explaining.contains(key) else { return false }
-        // The words are kept either way.
-        for i in library.entries.indices where library.entries[i].merchantKey == key && (library.entries[i].note ?? "").isEmpty {
-            library.entries[i].note = said
+        let oldName = info.name
+        // The words are kept either way (on the place note, and optionally on blank charges when called from a place explainer).
+        if stampAllCharges {
+            for i in library.entries.indices where library.entries[i].merchantKey == key && (library.entries[i].note ?? "").isEmpty {
+                library.entries[i].note = said
+            }
+            changed()
         }
-        changed()
         guard CloudAI.isEnabled else { return false }
         explaining.insert(key)
         defer { explaining.remove(key) }
         let amounts = library.entries.filter { $0.merchantKey == key }.map(\.amount)
         let typical = amounts.isEmpty ? 0 : amounts.reduce(0, +) / Double(amounts.count)
         guard let verdict = await Explainer.decide(statementText: info.sample, currentName: info.name, amount: typical, said: said) else { return false }
-        var category = Category.pickable.first { $0.rawValue == verdict.category }
+        // Re-verify after awaiting: if the person manually edited, confirmed, or removed the payee while waiting, respect their edit.
+        guard let current = library.merchants[key], !current.confirmed, current.source != .user else { return false }
+        var category = Category.pickable.first { $0.rawValue.caseInsensitiveCompare(verdict.category) == .orderedSame }
         var made = false
         if category == nil {
             let symbol = verdict.symbol.flatMap { CustomCategory.symbols.contains($0) ? $0 : nil } ?? "tag.fill"
@@ -123,7 +129,12 @@ extension BudgetStore {
         }
         guard let category else { return false }
         library.merchants[key]?.name = verdict.name
-        setCategory(category, forPlace: key)
+        library.merchants[key]?.category = category
+        library.merchants[key]?.source = .user
+        library.merchants[key]?.confirmed = true
+        if oldName != verdict.name { placeRenamed(from: oldName, to: verdict.name) }
+        withAnimation(.snappy) { changed() }
+        learnFromCorrection()
         showToast(made ? "Filed \(verdict.name) under a new category, \(category.displayName)." : "Filed \(verdict.name) under \(category.displayName).",
                   symbol: "checkmark.circle.fill")
         return true
@@ -175,8 +186,9 @@ extension BudgetStore {
         let old = library.merchants[entry.merchantKey]
         let existing = library.merchants.first { $0.value.name.caseInsensitiveCompare(trimmed) == .orderedSame && $0.key != entry.merchantKey }?.value
         let key = "own:" + UUID().uuidString
-        var info = MerchantInfo(name: existing?.name ?? trimmed, category: category ?? existing?.category ?? old?.category,
-                                source: .user, confirmed: true, sample: entry.description)
+        let resolvedCategory = category ?? existing?.category ?? old?.category
+        var info = MerchantInfo(name: existing?.name ?? trimmed, category: resolvedCategory,
+                                source: resolvedCategory != nil ? .user : .generic, confirmed: resolvedCategory != nil, sample: entry.description)
         info.domain = existing?.domain
         library.merchants[key] = info
         for i in indices {
@@ -188,8 +200,8 @@ extension BudgetStore {
         return (key, info)
     }
 
-    /// Saves what the person remembers about one charge. If the place is still a guess, the note is
-    /// reason enough to have the model look at it again.
+    /// Saves what the person remembers about one charge. Only triggers place-wide explanation when
+    /// this charge is the sole entry at an unconfirmed payee (never overwrites sibling charges' notes).
     func setNote(_ text: String, for id: Transaction.ID) {
         guard let i = library.entries.firstIndex(where: { $0.id == id }) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -197,9 +209,9 @@ extension BudgetStore {
         library.entries[i].note = trimmed.isEmpty ? nil : trimmed
         let key = library.entries[i].merchantKey
         changed()
-        // A note on a place that is still a guess is the person telling us what it was: act on it.
-        if !trimmed.isEmpty, library.merchants[key]?.confirmed == false, CloudAI.isEnabled {
-            Task { await explain(key, said: trimmed) }
+        let entryCount = library.entries.reduce(0) { $0 + ($1.merchantKey == key ? 1 : 0) }
+        if !trimmed.isEmpty, entryCount == 1, library.merchants[key]?.confirmed == false, CloudAI.isEnabled {
+            Task { await explain(key, said: trimmed, stampAllCharges: false) }
         }
     }
 
@@ -210,7 +222,8 @@ extension BudgetStore {
         if let a = f.accountID { list = list.filter { $0.accountID == a } }
         if let k = f.merchantKey { list = list.filter { $0.merchantKey == k } }
         if let name = f.merchant { list = list.filter { $0.merchant == name } }
-        if let s = f.storyID, let story = stories.first(where: { $0.id == s }) {
+        if let s = f.storyID {
+            guard let story = stories.first(where: { $0.id == s }) else { return [] }
             let ids = Set(story.entryIDs)
             list = list.filter { ids.contains($0.id) }
         }
@@ -239,13 +252,15 @@ extension BudgetStore {
     private func remembered(_ today: Date) -> (years: Int, charge: Transaction)? {
         let cal = Calendar.current
         let now = cal.dateComponents([.year, .month, .day], from: today)
+        guard let thisYear = now.year, let thisMonth = now.month, let thisDay = now.day else { return nil }
         let routine = Set(subscriptions().map(\.merchant))
         var best: (years: Int, charge: Transaction)?
-        for t in transactions where t.countsAsSpending && t.amount >= 15 && !Self.isBankWords(t.merchant) {
-            let c = cal.dateComponents([.year, .month, .day], from: t.date)
-            guard c.month == now.month, c.day == now.day, let year = c.year, let thisYear = now.year, year < thisYear,
-                  !routine.contains(t.merchant), ![Category.home, .bills, .fees].contains(t.category) else { continue }
-            if best == nil || t.amount > best!.charge.amount { best = (thisYear - year, t) }
+        for m in months where m.month == thisMonth && m.year < thisYear {
+            for t in spending(in: m) where t.amount >= 15 && ![Category.home, .bills, .fees].contains(t.category) {
+                guard cal.component(.day, from: t.date) == thisDay,
+                      !routine.contains(t.merchant), !Self.isBankWords(t.merchant) else { continue }
+                if best == nil || t.amount > best!.charge.amount { best = (thisYear - m.year, t) }
+            }
         }
         return best
     }
@@ -292,7 +307,13 @@ extension BudgetStore {
         if let i = list.firstIndex(where: { $0.id == c.id }) {
             let old = Category(list[i].name)
             list[i] = c
-            if old.rawValue != c.name { refile(from: old, to: Category(c.name)) }
+            if old.rawValue != c.name {
+                refile(from: old, to: Category(c.name))
+                if let amount = library.budgetOverrides?.removeValue(forKey: old.rawValue) {
+                    library.budgetOverrides?[c.name] = amount
+                }
+                if transactionFilter.category == old { transactionFilter.category = Category(c.name) }
+            }
         } else {
             list.append(c)
         }
@@ -306,6 +327,8 @@ extension BudgetStore {
     /// Deletes a custom category; anything filed there goes to "Other".
     func deleteCategory(_ category: CustomCategory) {
         refile(from: Category(category.name), to: .other)
+        library.budgetOverrides?.removeValue(forKey: category.name)
+        if library.budgetOverrides?.isEmpty == true { library.budgetOverrides = nil }
         let list = customCategories.filter { $0.id != category.id }
         library.customCategories = list
         CustomCategories.set(list)

@@ -57,7 +57,7 @@ enum StatementSchedule {
     }
 
     /// The close a month after `close`, on the account's day (or the month's last day, if it is shorter).
-    static func nextClose(after close: Date, day: Int) -> Date {
+    static func nextClose(after close: Date, day: Int, printed: Bool = true) -> Date {
         let cal = Calendar.current
         func dayInMonth(offset: Int) -> Date {
             let first = cal.date(from: cal.dateComponents([.year, .month], from: close)).flatMap { cal.date(byAdding: .month, value: offset, to: $0) } ?? close
@@ -69,8 +69,9 @@ enum StatementSchedule {
         if gap < 15 {
             // A close shifted early onto the end of the previous month (e.g. day=1 closed on Apr 30): jump a full cycle.
             next = dayInMonth(offset: 2)
-        } else if gap > 45 {
-            // A month-end close shifted late onto the 1st of the next month (e.g. day=31 closed on Jun 1): close at end of this month.
+        } else if gap > 45, printed, cal.component(.day, from: close) <= 3 {
+            // A printed month-end close shifted late onto the 1st-3rd of the next month (e.g. day=31 closed on Jun 1):
+            // close at end of this month. Never snap back for estimated (unprinted) lastDate PDFs.
             next = dayInMonth(offset: 0)
         }
         return next
@@ -84,17 +85,26 @@ enum StatementSchedule {
         return accounts.compactMap { account in
             guard let list = byAccount[account.id] else { return nil }
             // Two copies of one statement, or a statement read twice: one close a month.
+            // A printed billing period always wins over an estimated/year-end-summary lastDate in the same month.
             var newestInMonth: [String: Closing] = [:]
-            for c in list { let key = String(c.day.prefix(7)); if (newestInMonth[key]?.day ?? "") < c.day { newestInMonth[key] = c } }
+            for c in list {
+                let key = String(c.day.prefix(7))
+                if let existing = newestInMonth[key] {
+                    if existing.printed && !c.printed { continue }
+                    if c.printed && !existing.printed { newestInMonth[key] = c; continue }
+                }
+                if (newestInMonth[key]?.day ?? "") < c.day { newestInMonth[key] = c }
+            }
             let pairs = newestInMonth.values.sorted { $0.day < $1.day }.compactMap { closing -> (closing: Closing, date: Date)? in
                 DateParsing.parse(closing.day, format: "yyyy-MM-dd").map { (closing, $0) }
             }
             guard let newest = pairs.last else { return nil }
-            let closes = pairs.map(\.date)
+            let printedCloses = pairs.filter(\.closing.printed).map(\.date)
+            let closes = printedCloses.isEmpty ? pairs.map(\.date) : printedCloses
             let last = newest.date
             let day = closingDay(closes)
             var missing: [Date] = []
-            var next = nextClose(after: last, day: day)
+            var next = nextClose(after: last, day: day, printed: newest.closing.printed)
             while ready(next) <= startOfToday, missing.count <= quietAfter {
                 missing.append(next)
                 next = nextClose(after: next, day: day)

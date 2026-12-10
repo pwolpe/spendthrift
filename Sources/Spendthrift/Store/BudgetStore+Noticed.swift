@@ -69,15 +69,14 @@ extension BudgetStore {
     }
 
     func transactions(in discovery: Discovery) -> [Transaction] {
-        let ids = Set(discovery.entryIDs)
-        return transactions.filter { ids.contains($0.id) }
+        transactions(withIDs: discovery.entryIDs)
     }
 
     func dismissDiscovery(_ discovery: Discovery) {
         var dismissed = library.dismissedDiscoveries ?? []
         dismissed.insert(discovery.title.lowercased())
-        library.dismissedDiscoveries = dismissed
-        withAnimation(.snappy) { changed() }
+        withAnimation(.snappy) { library.dismissedDiscoveries = dismissed }
+        savedOnly()
     }
 
     func findDiscoveriesIfNeeded() async {
@@ -87,7 +86,7 @@ extension BudgetStore {
         let start = last.adding(-11)
         let recentBasis = { () -> String in
             let recent = self.transactions.filter { $0.month >= start }
-            return "\(start.key)|\(recent.count)|\(Int(recent.reduce(0) { $0 + abs($1.amount) }))"
+            return "\(start.key)|\(recent.count)|\(Int(recent.reduce(0) { $0 + $1.amount }))"
         }
         let basis = recentBasis()
         guard library.discoveriesBasis != basis else { return }
@@ -127,32 +126,39 @@ extension BudgetStore {
     private func isRecent(_ month: Month) -> Bool { months.last.map { month >= $0.adding(-11) } ?? false }
 
     private func yearBasis(_ year: Int) -> String {
-        let list = library.entries.filter { $0.date.hasPrefix(String(year)) }
-        return "\(list.count)|\(Int(list.reduce(0) { $0 + abs($1.amount) }))"
+        let list = transactions.filter { $0.month.year == year }
+        return "\(list.count)|\(Int(list.reduce(0) { $0 + $1.amount }))"
     }
 
     /// What was noticed that touches this month or year, with only the charges that fall inside it.
     func noticed(in scope: NoticedScope) -> [(item: Discovery, charges: [Transaction])] {
-        let dismissed = library.dismissedDiscoveries ?? []
-        let source: [Discovery]
-        let inside: (Transaction) -> Bool
-        switch scope {
-        case .last12:
-            source = discoveries; inside = { _ in true }
-        case .year(let year):
-            source = library.discoveriesByYear?[String(year)]?.items ?? []
-            inside = { $0.month.year == year }
-        case .month(let month):
-            source = isRecent(month) ? discoveries : (library.discoveriesByYear?[String(month.year)]?.items ?? [])
-            inside = { $0.month == month }
+        let scopeKey: String = switch scope {
+        case .last12: "last12"
+        case .year(let y): "y\(y)"
+        case .month(let m): "m\(m.key)"
         }
-        let active = source.filter { !dismissed.contains($0.title.lowercased()) }
-        guard !active.isEmpty else { return [] }
-        let needed = Set(active.flatMap(\.entryIDs))
-        let byID = Dictionary(transactions(withIDs: needed).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        return active.compactMap { item in
-            let charges = item.entryIDs.compactMap { byID[$0] }.filter(inside)
-            return charges.isEmpty ? nil : (item, charges)
+        let dismissed = library.dismissedDiscoveries ?? []
+        return cached("noticed|\(scopeKey)|\(dismissed.count)") {
+            let source: [Discovery]
+            let inside: (Transaction) -> Bool
+            switch scope {
+            case .last12:
+                source = discoveries; inside = { _ in true }
+            case .year(let year):
+                source = library.discoveriesByYear?[String(year)]?.items ?? []
+                inside = { $0.month.year == year }
+            case .month(let month):
+                source = isRecent(month) ? discoveries : (library.discoveriesByYear?[String(month.year)]?.items ?? [])
+                inside = { $0.month == month }
+            }
+            let active = source.filter { !dismissed.contains($0.title.lowercased()) }
+            guard !active.isEmpty else { return [] }
+            let needed = Set(active.flatMap(\.entryIDs))
+            let byID = Dictionary(transactions(withIDs: needed).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            return active.compactMap { item in
+                let charges = item.entryIDs.compactMap { byID[$0] }.filter(inside)
+                return charges.isEmpty ? nil : (item, charges)
+            }
         }
     }
 
@@ -180,6 +186,7 @@ extension BudgetStore {
         readingYears.insert(year)
         defer { readingYears.remove(year) }
         guard let found = await discover(in: transactions.filter { $0.month.year == year }) else { return }
+        guard yearBasis(year) == basis else { return }
         var all = library.discoveriesByYear ?? [:]
         all[String(year)] = YearFindings(basis: basis, items: found)
         library.discoveriesByYear = all
@@ -190,7 +197,7 @@ extension BudgetStore {
     }
 
     var storiesBasis: String {
-        "\(library.entries.count)|\(Int(library.entries.reduce(0) { $0 + abs($1.amount) }))"
+        "\(transactions.count)|\(Int(transactions.reduce(0) { $0 + $1.amount }))"
     }
 
     /// What the trip finder reads: every charge that counts as spending.
@@ -202,7 +209,7 @@ extension BudgetStore {
         }
     }
     nonisolated private static func basis(_ lines: [StoryFinder.Line]) -> String {
-        "\(lines.count)|\(Int(lines.reduce(0) { $0 + abs($1.amount) }))"
+        "\(lines.count)|\(Int(lines.reduce(0) { $0 + $1.amount }))"
     }
 
     func findStoriesIfNeeded() async {
@@ -242,8 +249,11 @@ extension BudgetStore {
             let now = Dictionary(grouping: storyLines(), by: { String($0.date.prefix(4)) })
             let fresh = read.filter { Self.basis(now[$0.key] ?? []) == Self.basis(byYear[$0.key] ?? []) }
             var yearOf: [UUID: String] = [:]
-            for entry in library.entries { yearOf[entry.id] = String(entry.date.prefix(4)) }
-            let kept = (library.stories ?? []).filter { story in !story.entryIDs.contains { fresh[yearOf[$0] ?? ""] != nil } }
+            for t in transactions { yearOf[t.id] = String(t.month.year) }
+            let kept = (library.stories ?? []).filter { story in
+                // Drop stories with zero live transactions (removed/kept-apart) or belonging to a freshly re-read year.
+                story.entryIDs.contains { yearOf[$0] != nil } && !story.entryIDs.contains { fresh[yearOf[$0] ?? ""] != nil }
+            }
             library.stories = (kept + fresh.values.flatMap { $0 }).sorted { $0.start > $1.start }
             var years = known.filter { now[$0.key] != nil }
             for year in fresh.keys { years[year] = Self.basis(byYear[year] ?? []) }

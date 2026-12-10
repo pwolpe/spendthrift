@@ -64,9 +64,10 @@ struct SavingsCard: View {
 /// One line for the Overview: how much there is to be had, and the way to it.
 struct SavingsStrip: View {
     @Environment(BudgetStore.self) private var store
+    var besides: Set<String> = []
 
     var body: some View {
-        let ideas = store.savingsIdeas()
+        let ideas = store.savingsIdeas().filter { idea in idea.kind != .habit || idea.payee.map(besides.contains) != true }
         if !ideas.isEmpty {
             Button { store.stepInto(.spending) } label: {
                 HStack(spacing: 12) {

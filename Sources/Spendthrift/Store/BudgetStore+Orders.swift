@@ -45,18 +45,26 @@ extension BudgetStore {
     }
 
 
-    private func refreshOrderRows() {
+    private struct BuiltOrders: Sendable {
+        let rows: [OrderRow]
+        let people: [String]
+        let coverage: OrderCoverage
+        let chargeList: [OrderCharge]
+    }
+
+    nonisolated private static func buildOrderState(orders: OrderBook, charges: [OrderMatcher.Charge]) -> BuiltOrders {
         var charge: [Int: UUID] = [:]
+        charge.reserveCapacity(orders.matches.count)
         for (id, match) in orders.matches {
             guard let uuid = UUID(uuidString: id) else { continue }
             for i in match.items { charge[i] = uuid }
         }
         // A refund comes off every item of its order in proportion.
         var ordered: [String: Int] = [:]
+        ordered.reserveCapacity(orders.items.count / 2)
         for item in orders.items { ordered[item.orderID, default: 0] += max(0, item.cents) }
         let refunds = orders.refunds ?? [:], sorted = orders.sorted ?? [:]
-        var dates: [String: Date] = [:]
-        // The same name, kind and person come up again and again: squeeze each for searching only once.
+        var dates: [String: (date: Date, month: Month)] = [:]
         var squeezed: [String: String] = [:]
         func squeeze(_ text: String) -> String {
             if let done = squeezed[text] { return done }
@@ -64,10 +72,22 @@ extension BudgetStore {
             squeezed[text] = done
             return done
         }
-        orderRows = orders.items.enumerated().compactMap { i, item in
-            let parsed = dates[item.date] ?? DateParsing.parse(item.date, format: "yyyy-MM-dd")
-            guard let date = parsed else { return nil }
-            dates[item.date] = date
+        var rows: [OrderRow] = []
+        rows.reserveCapacity(orders.items.count)
+        var peopleSet: Set<String> = []
+        var lastDate: String?
+        for (i, item) in orders.items.enumerated() {
+            let parsed: (date: Date, month: Month)
+            if let cached = dates[item.date] {
+                parsed = cached
+            } else if let date = DateParsing.parse(item.date, format: "yyyy-MM-dd") {
+                parsed = (date, Month(isoDay: item.date) ?? Month(date: date))
+                dates[item.date] = parsed
+            } else {
+                continue
+            }
+            if let who = item.who { peopleSet.insert(who) }
+            if lastDate == nil || item.date > lastDate! { lastDate = item.date }
             let read = sorted[item.name]
             let category = read.map { Category($0.category) } ?? item.roughCategory
             let name = read?.name ?? item.name
@@ -75,37 +95,42 @@ extension BudgetStore {
             if let back = refunds[item.orderID], let whole = ordered[item.orderID], whole > 0 {
                 net = max(0, item.cents - Int((Double(item.cents) * Double(min(back, whole)) / Double(whole)).rounded()))
             }
-            // Until the model has said what kind of thing it is, the shop's own shelf stands in.
             let kind = read?.kind ?? (item.shop == .digital ? "Kindle & Digital Media" : item.shop == .groceries ? "Fresh Food" : "Not Read Yet")
-            return OrderRow(id: i, item: item, date: date, month: Month(date: date), name: name, category: category, kind: kind, net: net,
-                            haystack: [name, item.name, kind, category.rawValue, item.who ?? ""].map(squeeze).joined(separator: " "),
-                            charge: charge[i])
+            let haystack = squeeze(name) + " " + squeeze(item.name) + " " + squeeze(kind) + " " + squeeze(category.rawValue) + (item.who.map { " " + squeeze($0) } ?? "")
+            rows.append(OrderRow(id: i, item: item, date: parsed.date, month: parsed.month, name: name, category: category, kind: kind, net: net,
+                                 haystack: haystack, charge: charge[i]))
         }
-        // The page opens on the latest year with orders: what was bought lately, not thirty years at once.
-        // (All Time is one click away, and anything the person chooses after this is left alone.)
+        var coverage = OrderCoverage()
+        coverage.through = lastDate.flatMap { dates[$0]?.date ?? DateParsing.parse($0, format: "yyyy-MM-dd") }
+        var list: [OrderCharge] = []
+        list.reserveCapacity(charges.count)
+        for c in charges {
+            let itemized = orders.matches[c.id.uuidString] != nil
+            coverage.charges += 1
+            if itemized { coverage.itemized += 1 } else if let lastDate, c.date > lastDate { coverage.newer += 1 }
+            list.append(OrderCharge(id: c.id, date: c.date, amount: Double(c.cents) / 100, itemized: itemized, shop: c.shop))
+        }
+        return BuiltOrders(rows: rows, people: peopleSet.sorted(), coverage: coverage, chargeList: list)
+    }
+
+    private func applyBuiltOrders(_ built: BuiltOrders) {
+        orderRows = built.rows
         if !orderScopeDefaulted, let latest = orderRows.map(\.month.year).max() {
             orderScopeDefaulted = true
             if case .all = orderScope { orderScope = .year(latest) }
         }
-        orderPeople = Array(Set(orders.items.compactMap(\.who))).sorted()
-        var coverage = OrderCoverage()
-        let last = orders.items.map(\.date).max()
-        coverage.through = last.flatMap { DateParsing.parse($0, format: "yyyy-MM-dd") }
-        let charges = orderCharges, apart = apartEntryIDs
-        var list: [OrderCharge] = []
-        for c in charges {
-            let itemized = orders.matches[c.id.uuidString] != nil
-            coverage.charges += 1
-            if itemized { coverage.itemized += 1 } else if let last, c.date > last { coverage.newer += 1 }
-            if !apart.contains(c.id) { list.append(OrderCharge(id: c.id, date: c.date, amount: Double(c.cents) / 100, itemized: itemized, shop: c.shop)) }
-        }
-        orderCoverage = coverage
-        orderChargeList = list
+        orderPeople = built.people
+        orderCoverage = built.coverage
+        orderChargeList = built.chargeList
         DerivedCache.shared.ordersChanged()
     }
 
+    func refreshOrderRows() {
+        applyBuiltOrders(Self.buildOrderState(orders: orders, charges: orderCharges))
+    }
+
     /// Charges on accounts kept apart: not the person's own, so not part of this tie-out either.
-    private var apartEntryIDs: Set<UUID> { Set(setApart.map(\.id)) }
+    private var apartAccountIDs: Set<UUID> { Set(library.accounts.filter { $0.apart != nil }.map(\.id)) }
 
     /// A few sentences about one stretch of orders, written by the model from totals the app worked out.
     /// Written once for a given set of facts and kept; nil while it is being written or when the model is off.
@@ -123,6 +148,8 @@ extension BudgetStore {
         guard let text = await Timeout.run(45, { try? await CloudAI.complete(job: "Amazon: the short version", system: system, user: facts, json: false, maxTokens: 400, temperature: 0.4, timeout: 40) }),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = Set(ChatAnalyst.dollarAmounts(in: facts))
+        guard ChatAnalyst.dollarAmounts(in: clean).allSatisfy(allowed.contains) else { return nil }
         var reads = orders.reads ?? [:]
         reads[key] = basis + "\t" + clean
         if reads.count > 200 { reads = Dictionary(uniqueKeysWithValues: Array(reads).suffix(150)) }
@@ -152,33 +179,46 @@ extension BudgetStore {
     }
 
     func loadOrders() async {
-        let file = paths.ordersFile, entries = library.entries
-        // Read the file and pick out the charges it could explain away from the main thread: the
+        let file = paths.ordersFile, entries = library.entries, apart = apartAccountIDs, startRev = revision
+        // Read the file, pick out charges, and lay out rows away from the main thread: the
         // window is already up, and nothing on it should wait for this.
-        let (saved, charges) = await Task.detached(priority: .utility) { (OrderBook.load(file), Self.orderCharges(in: entries)) }.value
+        let (saved, charges, prebuilt) = await Task.detached(priority: .utility) { () -> (OrderBook, [OrderMatcher.Charge], BuiltOrders?) in
+            let book = OrderBook.load(file)
+            let charges = Self.orderCharges(in: entries, excludingAccounts: apart)
+            guard !book.items.isEmpty else { return (book, charges, nil) }
+            return (book, charges, Self.buildOrderState(orders: book, charges: charges))
+        }.value
         guard !saved.items.isEmpty else { return }
-        if orderChargeCache == nil, entries.count == library.entries.count { orderChargeCache = charges }
+        if orderChargeCache == nil, startRev == revision { orderChargeCache = charges }
         Launch.mark("orders read")
-        orders = saved
-        refreshOrderRows()
+        if orders.items.isEmpty, let prebuilt, startRev == revision {
+            orders = saved
+            applyBuiltOrders(prebuilt)
+        } else {
+            // Another order export or library edit arrived before startup loading finished.
+            if orders.items.isEmpty { orders = saved } else { orders.merge(saved.items, refunds: saved.refunds ?? [:]) }
+            let bookSnapshot = orders, currentCharges = orderCharges
+            let built = await Task.detached(priority: .utility) { Self.buildOrderState(orders: bookSnapshot, charges: currentCharges) }.value
+            applyBuiltOrders(built)
+        }
         Launch.mark("order rows laid out")
         await rematchOrders()   // statements may have been added since the orders were last lined up
         Launch.mark("orders rematched")
         await readOrderListings()
     }
 
-    /// The charges an order export could explain: spending at the shops it covers.
+    /// The charges an order export could explain: spending at the shops it covers (excluding kept-apart accounts).
     /// Worked out once for each state of the library and kept: it means reading every line on file.
     private var orderCharges: [OrderMatcher.Charge] {
         if let kept = orderChargeCache { return kept }
-        let charges = Self.orderCharges(in: library.entries)
+        let charges = Self.orderCharges(in: library.entries, excludingAccounts: apartAccountIDs)
         orderChargeCache = charges
         return charges
     }
 
-    nonisolated private static func orderCharges(in entries: [LedgerEntry]) -> [OrderMatcher.Charge] {
+    nonisolated private static func orderCharges(in entries: [LedgerEntry], excludingAccounts apart: Set<UUID>) -> [OrderMatcher.Charge] {
         entries.compactMap { entry in
-            guard entry.amount > 0, let shop = OrderMatcher.shop(of: entry.description) else { return nil }
+            guard !apart.contains(entry.accountID), entry.amount > 0, let shop = OrderMatcher.shop(of: entry.description) else { return nil }
             return .init(id: entry.id, date: entry.date, cents: Int((entry.amount * 100).rounded()), shop: shop)
         }
     }
@@ -186,14 +226,16 @@ extension BudgetStore {
     /// Lines the charges up with the orders again (new statements or a new export can both change the answer).
     func rematchOrders() async {
         guard !orders.items.isEmpty else { return }
-        let charges = orderCharges, items = orders.items, file = paths.ordersFile
+        let charges = orderCharges, items = orders.items, file = paths.ordersFile, startRev = revision
         let pins = (orders.pins ?? [:]).mapValues(\.order)
-        let matches = await Task.detached { OrderMatcher.match(charges, to: items, pins: pins) }.value
-        guard items == orders.items else { return }   // another export arrived meanwhile; its own pass will follow
+        let matches = await Task.detached(priority: .utility) { OrderMatcher.match(charges, to: items, pins: pins) }.value
+        guard items == orders.items, startRev == revision else { return }   // another export or library edit arrived meanwhile
         guard matches != orders.matches || orderRows.isEmpty else { return }
         orders.matches = matches
-        refreshOrderRows()
         let book = orders
+        let built = await Task.detached(priority: .utility) { Self.buildOrderState(orders: book, charges: charges) }.value
+        guard items == orders.items, startRev == revision else { return }
+        applyBuiltOrders(built)
         book.save(to: file)
     }
 
@@ -348,11 +390,13 @@ extension BudgetStore {
         var report: [String] = []
         let isCheck = { (e: LedgerEntry) in e.amount > 0 && e.description.range(of: #"^check\s*#?\s*\d+"#, options: [.regularExpression, .caseInsensitive]) != nil }
         let number = { (e: LedgerEntry) in String(e.description.filter(\.isNumber).drop(while: { $0 == "0" })) }
+        var markedAny = false
         for source in (library.sources ?? []) where source.isPDF && source.checksRead != true {
             let waiting = library.entries.contains { $0.sourceID == source.id && isCheck($0) }
             var pictures: [Data] = []
             if waiting, let document = PDFDocument(url: paths.statementFile(source)), !document.isLocked {
-                pictures = CheckReader.picturePages(of: document).compactMap(CheckReader.picture)
+                let holders = CheckReader.holderNames(in: document)
+                pictures = CheckReader.picturePages(of: document).compactMap { CheckReader.picture(of: $0, holderNames: holders) }
             }
             var read: [CheckReader.Check] = [], failed = false
             for picture in pictures {
@@ -378,13 +422,16 @@ extension BudgetStore {
                 }
                 report.append("\(entry.date) \(entry.description) \(Money.format(entry.amount)) → \(check.payee) | \(check.memo) | \(library.merchants[key]?.category?.rawValue ?? "")")
             }
-            if let s = library.sources?.firstIndex(where: { $0.id == source.id }) { library.sources?[s].checksRead = true }
+            if let s = library.sources?.firstIndex(where: { $0.id == source.id }) {
+                library.sources?[s].checksRead = true
+                markedAny = true
+            }
         }
         if !report.isEmpty {
             pruneUnusedPlaces()
             withAnimation(.snappy) { changed() }
-        } else {
-            saveNow()
+        } else if markedAny {
+            savedOnly()
         }
         return report
     }

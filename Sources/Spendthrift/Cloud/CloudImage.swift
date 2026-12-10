@@ -6,18 +6,37 @@ import Foundation
 /// out a daydream about a purchase he really made. The photo goes along every time so it stays him.
 enum CloudImage {
     static let defaultModel = Models.image
-    static var model: String {
-        get { UserDefaults.standard.string(forKey: "cloudImageModel") ?? defaultModel }
-        set { UserDefaults.standard.set(newValue, forKey: "cloudImageModel") }
+    private static let modelKey = "cloudImageModel"
+    private static let defaultStampKey = "cloudImageDefaultModel"
+    private static let checkedKey = "cloudImageModelCheckedAt"
+
+    /// Resets any cached image model choice whenever the app ships with a newer `Models.image` default.
+    static func syncDefaultModel(in defaults: UserDefaults = .standard, shipped: String = defaultModel) {
+        if defaults.string(forKey: defaultStampKey) != shipped {
+            defaults.removeObject(forKey: modelKey)
+            defaults.removeObject(forKey: checkedKey)
+            defaults.set(shipped, forKey: defaultStampKey)
+        }
     }
 
-    /// The best image model on offer today. Image models improve every few months, so rather than
-    /// name one here for good, the app reads what's available and has the writing model choose.
+    static var model: String {
+        get {
+            syncDefaultModel()
+            return UserDefaults.standard.string(forKey: modelKey) ?? defaultModel
+        }
+        set {
+            UserDefaults.standard.set(defaultModel, forKey: defaultStampKey)
+            UserDefaults.standard.set(newValue, forKey: modelKey)
+        }
+    }
+
+    /// The best image model on offer today. Prefers the shipped `Models.image` when OpenRouter serves it,
+    /// and falls back to letting the writing model choose from current image-to-image models if it is ever retired.
     static func bestModel() async -> String {
-        let checkedKey = "cloudImageModelCheckedAt"
+        syncDefaultModel()
         let lastChecked = UserDefaults.standard.double(forKey: checkedKey)
         if lastChecked > 0, Date.now.timeIntervalSince1970 - lastChecked < 7 * 86_400,
-           UserDefaults.standard.string(forKey: "cloudImageModel") != nil {
+           UserDefaults.standard.string(forKey: modelKey) != nil {
             return model
         }
         guard let url = URL(string: "https://openrouter.ai/api/v1/models"),
@@ -32,6 +51,11 @@ enum CloudImage {
         }
         let ids = candidates.compactMap { $0["id"] as? String }
         guard !ids.isEmpty else { return model }
+        if ids.contains(defaultModel) {
+            model = defaultModel
+            UserDefaults.standard.set(Date.now.timeIntervalSince1970, forKey: checkedKey)
+            return defaultModel
+        }
         let lines = candidates.map { entry -> String in
             let released = Date(timeIntervalSince1970: (entry["created"] as? Double) ?? 0).formatted(.iso8601.year().month().day())
             let about = String(((entry["description"] as? String) ?? "").prefix(220)).replacingOccurrences(of: "\n", with: " ")
@@ -81,53 +105,77 @@ enum CloudImage {
     }
 
     /// One sentence saying what is going on in the picture, and the dry line printed under it.
-    static func scene(merchant: String, category: String, amount: Double, cast: [String] = ["Tony"], trip: String? = nil, tripPlace: String? = nil) async -> Scene? {
+    static func scene(merchant: String, category: String, amount: Double, cast: [String] = ["Tony"],
+                      trip: String? = nil, tripPlace: String? = nil,
+                      visitCount: Int = 1, yearsAgo: Int? = nil, orderItem: String? = nil, season: String? = nil) async -> Scene? {
         guard !cast.isEmpty else { return nil }
         let system = """
         You design the picture at the top of Spendthrift, a playful personal budgeting app starring two friends, \
-        Tony and Paul. Each picture is a cartoon of one or both of them in a Walter Mitty daydream: an ordinary purchase he really made, \
-        blown up into a wildly heroic, absurd, joyful fantasy. Seeing it should make him laugh out loud, because \
-        it is so specifically about where he really just spent money.
+        Tony and Paul. Each picture is a wildly detailed, joyful Walter Mitty daydream: an ordinary purchase really made, \
+        blown up into an unforgettable cinematic comedy adventure. Seeing it should make them laugh out loud, because \
+        it is so specifically about where they really spent money.
+
+        Character chemistry:
+        - Tony is the exuberant, big-hearted adventurer who leans headfirst into the fantasy with dramatic flair and swagger.
+        - Paul is his wry, observant partner-in-crime — half amused co-conspirator, half deadpan bookkeeper — who might \
+        be navigating with an absurdly serious brass compass, holding up a scoreboard, balancing a tray, or presenting the \
+        receipt like official evidence while Tony strikes the heroic pose (or swapping roles whenever funnier).
 
         Given the purchase, reply with JSON only: {"scene": "...", "receipt": "...", "what": "...", "caption": "..."}
 
-        scene: one or two sentences, starting with "he is", describing the daydream: what he is (or they are), what he is \
-        doing, what he wears and where. Tie it concretely to this exact business: what it sells, its colors, its \
-        setting, what people do there. Then exaggerate it into an adventure. Examples: a coffee and donut shop -> \
-        "he is a triumphant explorer in a pith helmet, planting a flag on the summit of a mountain of glazed \
-        donuts, a river of iced coffee running through an orange and pink valley below"; a rideshare -> "he is a \
-        chariot racer in a Roman arena, the chariot a small pink-trimmed city car pulled by four scooters, the \
-        crowd going wild"; an electric utility -> "he is a mad scientist in a castle laboratory, throwing a giant \
-        switch as lightning lights a single enormous light bulb"; a parking garage -> "he is a stunt driver \
-        leaping a convertible between the rooftops of two parking garages, valets holding up scorecards". \
-        Any costume must leave his whole face clearly visible. Funny side characters and details are welcome. \
-        Do not ask for any words, lettering or logos in the picture other than the receipt below.
+        scene: two vivid sentences describing the daydream: what he is (or they are), what they are doing, what they wear, \
+        the expressive visual comedy, and the lush cinematic setting. Tie it concretely to this exact business: what it sells, \
+        its signature colors, its atmosphere, and any real detail provided (first visit vs regular, specific item ordered, trip \
+        location, season, or throwback year). Pack the midground and background with witty storytelling props and funny \
+        supporting characters (curious animals, impressed bystanders, tiny absurd details). Any costume must leave each man's \
+        whole face clearly visible — never helmets, visors, masks or dark sunglasses. Do not ask for any words, lettering or \
+        logos in the picture other than the receipt below.
 
-        receipt: one sentence. In every picture one of them is holding the receipt for this purchase, and it is \
-        part of the joke. Say who holds it and how, so that it belongs in this scene and feels natural there: held \
-        aloft like a trophy, read like a treasure map, waved at a dragon, presented to a judge, clutched in triumph \
-        at the finish line. It is always an ordinary long white paper till receipt, held flat and facing us, big \
-        and close enough to read; never rolled up, folded, burning or turned away. Do not write what it says.
+        receipt: one sentence. In every picture one of them is holding the receipt for this purchase, and it is part of the \
+        visual joke. Say who holds it and how, so that it belongs naturally in this scene: held aloft like a championship \
+        trophy, studied like a treasure map, handed to a dragon, held up as a ticket at the velvet rope, presented to a \
+        bewildered referee. It is always an ordinary long white paper till receipt, held flat and facing us, big and close \
+        enough to read; never rolled up, folded, crumpled, burning or turned away. Do not write what it says.
 
         what: what this business sells, in one to three plain words, as a receipt would list it ("Coffee & donuts", \
-        "Groceries", "Car ride", "Electricity", "Dinner for two"). Do not invent specific items or brands.
+        "Groceries", "Car ride", "Electricity", "Dinner for two"). Do not invent brands that were not given.
 
         caption: one dry, fond line to print under the picture, at most 12 words, in the voice of a deadpan \
         bookkeeper who is quietly amused by this purchase and this daydream. Wry, specific, never scolding. \
         No awards-show language, no "Nominated", no exclamation marks. Do not mention the amount.
         """
         // A different flavor of daydream each time, so the pictures don't settle into one joke.
-        let flavor = ["a blockbuster action movie", "a space adventure", "a medieval legend", "a spy thriller", "a nature documentary",
-                      "an Olympic final", "a superhero comic", "a jungle expedition", "a rock concert", "a fairy tale", "a heist movie",
-                      "a western", "a monster movie", "an old Hollywood musical", "a polar expedition", "a magic show",
-                      "a samurai epic", "a circus", "a pirate adventure", "a deep sea voyage"].randomElement()!
+        let flavor = ["a blockbuster action movie", "a retro space adventure", "a medieval legend", "a suave spy thriller",
+                      "a BBC nature documentary", "an Olympic gold-medal final", "a golden-age superhero comic",
+                      "a lush jungle expedition", "a stadium rock concert", "a mischievous fairy tale", "a clever heist movie",
+                      "a sun-baked spaghetti western", "a campy monster movie", "a grand old Hollywood musical",
+                      "a heroic polar expedition", "a theatrical magic show", "a sweeping samurai epic",
+                      "a vintage three-ring circus", "a swashbuckling pirate voyage", "a Jules Verne deep-sea voyage",
+                      "a Wes Anderson grand hotel caper", "a Formula 1 victory lap", "a time-machine expedition"].randomElement()!
         let who = cast.count > 1
-            ? " This picture stars two friends, \(cast.joined(separator: " and ")), together: start the scene with \"they are\" and give each of them something to do. Say by name which of them holds the receipt. The caption may name them both."
+            ? " This picture stars both friends, \(cast.joined(separator: " and ")), together: start the scene with \"they are\" and give Tony and Paul complementary comic roles that play off each other. Say by name which of them holds the receipt. The caption may name them both."
             : " This picture stars \(cast[0]) alone: \"he\" is \(cast[0]), the only one of the two friends in the picture, and he is the one holding the receipt. Do not mention or include \(cast[0] == "Tony" ? "Paul" : "Tony"), and do not use either name in the scene or the receipt sentence: write \"he\"."
-        // A purchase from a trip is set where the trip was: that is what makes someone ask how it knew.
+        var extras: [String] = []
         let place = [trip, tripPlace].compactMap { $0 }.joined(separator: ", ")
-        let away = place.isEmpty ? "" : " This was bought on a trip: \(place). Set the daydream unmistakably there: its landscape, landmarks, weather and local color, with this business as part of the scene."
-        let user = "Purchase: \(merchant) (\(category)), \(Money.format(amount)). This time, make the daydream \(flavor).\(away)\(who) Hats, helmets and masks stay off his head so the whole face shows."
+        if !place.isEmpty {
+            extras.append("This was bought on a trip: \(place). Set the daydream unmistakably there: its landscape, landmarks, architecture, weather and local color, with this business woven into the scene.")
+        }
+        if let yearsAgo, yearsAgo >= 1 {
+            extras.append("This is a nostalgic \"on this day \(yearsAgo) \(yearsAgo == 1 ? "year" : "years") ago\" flashback: add subtle playful time-travel or vintage-memory props.")
+        }
+        if visitCount == 1 {
+            extras.append("This was a very first visit to this place: weave in a playful \"uncharted territory / first expedition\" note.")
+        } else if visitCount >= 15 {
+            extras.append("He is a legendary regular here (\(visitCount) visits): weave in a funny VIP-regular detail like a reserved golden booth, a portrait on the wall, or staff greeting him like royalty.")
+        }
+        if let orderItem, !orderItem.isEmpty {
+            extras.append("The actual item ordered was: \(orderItem). Make that exact object a hilarious oversized or heroic prop in the daydream.")
+        }
+        if let season, !season.isEmpty {
+            extras.append("Season: \(season).")
+        }
+        let extraText = extras.isEmpty ? "" : " " + extras.joined(separator: " ")
+        let user = "Purchase: \(merchant) (\(category)), \(Money.format(amount)). This time, make the daydream \(flavor).\(extraText)\(who) Hats, helmets and masks stay off so every face shows clearly."
         let reply = await Timeout.run(40) {
             try? await CloudAI.complete(job: "Daily picture: planning", system: system, user: user, json: true, maxTokens: 3_000, temperature: 1.0, timeout: 35)
         }
@@ -140,20 +188,58 @@ enum CloudImage {
         return Scene(scene: scene, caption: caption, what: what.isEmpty ? category : what)
     }
 
+    /// Plans a bespoke Month-in-Review premiere poster celebrating one finished month.
+    static func monthPosterScene(month: String, totalSpent: String, topCategory: String, topMerchant: String,
+                                 trip: String?, cast: [String]) async -> Scene? {
+        guard !cast.isEmpty else { return nil }
+        let system = """
+        You design a celebratory end-of-month poster starring two friends, Tony and Paul, wrapping up one month of life \
+        in Spendthrift. Reply with JSON only: {"scene": "...", "what": "...", "caption": "..."}.
+        scene: two vivid sentences describing a festive movie-premiere or magazine-cover tableau starring both friends \
+        celebrating the highlights of this month (their top category, favorite spot, and any trip). Tony strikes a triumphant \
+        pose; Paul holds up a giant crisp paper ledger receipt summarizing the month with an amused grin. No masks or helmets. \
+        Do not ask for any text or words in the image except the receipt.
+        what: 2-3 words summarizing the month's theme ("\(month) recap").
+        caption: one wry, warm bookkeeper line under 12 words, no exclamation marks, no dollar amounts.
+        """
+        let tripNote = trip.map { " Highlight trip: \($0)." } ?? ""
+        let user = "Month: \(month). Total spent: \(totalSpent). Top category: \(topCategory). Most visited spot: \(topMerchant).\(tripNote) Cast: \(cast.joined(separator: " and "))."
+        let reply = await Timeout.run(35) {
+            try? await CloudAI.complete(job: "Month poster: planning", system: system, user: user, json: true, maxTokens: 2_000, temperature: 0.9, timeout: 30)
+        }
+        guard let reply, let o = CloudAI.object(from: reply), let scene = o["scene"] as? String, !scene.isEmpty else { return nil }
+        let what = String(((o["what"] as? String) ?? "\(month) recap").prefix(26))
+        var caption = ((o["caption"] as? String) ?? "").replacingOccurrences(of: "*", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\" \n"))
+        if caption.isEmpty || caption.count > 120 { caption = "\(month), signed, sealed, and filed." }
+        return Scene(scene: scene, caption: caption, what: what.isEmpty ? "\(month) recap" : what)
+    }
+
     /// Draws the scene as a wide cartoon, with Tony's photo as the model for his face. Nil if it couldn't be drawn.
     /// Every picture is drawn in a different manner, so opening the app is a small surprise each time.
     /// Only manners that can carry a real face: each was tried with the photos, and flatter ones
     /// (pixel art, paper cut, woodblock) lost the likeness.
     static let styles: [(id: String, look: String)] = [
-        ("3d", "a modern 3D animated feature film: soft rounded shapes, rich lighting, expressive faces"),
-        ("strip", "a classic mid-century newspaper comic strip: a slightly wobbly hand-inked black line, flat muted colors, very little shading, gentle deadpan humor"),
-        ("clay", "stop-motion claymation: everything sculpted from modelling clay with visible thumbprints, miniature handmade sets, warm studio lighting"),
-        ("anime", "a hand-painted Japanese animated film: lush painted backgrounds, soft clean line work, gentle colors, a sense of wonder"),
-        ("popart", "a 1960s pop-art comic book panel: thick black ink outlines, halftone dots, flat primary colors, dramatic action lines"),
-        ("poster", "a vintage 1930s travel poster: flat screen-printed color blocks, strong geometric composition, a limited warm palette, subtle paper grain"),
-        ("watercolor", "a loose ink-and-watercolor magazine cartoon: quick confident pen lines, soft washes of color, plenty of white paper, dry wit"),
-        ("saturday", "a 1960s Saturday-morning television cartoon: flat cel colors, thick clean outlines, stylized angular backgrounds, big goofy energy"),
+        ("3d", "a modern 3D animated feature film: sculptural lighting, rich tactile textures, cinematic depth of field, expressive faces"),
+        ("strip", "a classic mid-century newspaper comic strip: lively hand-inked black brush line, warm flat newsprint colors, gentle deadpan humor"),
+        ("clay", "handcrafted stop-motion claymation: everything sculpted from modelling clay with visible thumbprints, miniature sets, warm studio rim lighting"),
+        ("anime", "a hand-painted Japanese animated film: lush gouache backgrounds, luminous skies, clean expressive line work, a sense of wonder"),
+        ("popart", "a 1960s pop-art comic book panel: crisp black ink outlines, vintage halftone dots, punchy flat primary colors, kinetic action lines"),
+        ("poster", "a vintage 1930s luxury travel poster: bold screen-printed color blocks, sweeping geometric composition, warm limited palette, subtle linen paper grain"),
+        ("watercolor", "a loose ink-and-watercolor magazine cartoon: confident nib pen lines, luminous watercolor washes, generous paper light, dry wit"),
+        ("saturday", "a 1960s Saturday-morning television cartoon: crisp cel colors, bold expressive outlines, playful mid-century modern backgrounds, big goofy energy"),
+        ("ligne", "classic European ligne claire adventure comic (Tintin / Moebius): razor-sharp uniform ink contours, luminous flat architectural colors, rich bustling background detail"),
+        ("diorama", "a tilt-shift handcrafted miniature tabletop diorama: sculpted painted figurines in an intricately lit theatrical shoebox set, shallow depth of field, warm spotlighting"),
+        ("editorial", "a New Yorker magazine cover gouache illustration: painterly matte brushwork, warm witty metropolitan palette, lively storytelling background, sharp caricature"),
     ]
+
+    /// Picks a style suited to the subject without repeating recently used styles.
+    static func style(forTrip: Bool, excluding used: Set<String>) -> (id: String, look: String) {
+        let preferred: [String] = forTrip ? ["poster", "ligne", "watercolor", "anime", "editorial"] : styles.map(\.id)
+        let pool = styles.filter { preferred.contains($0.id) && !used.contains($0.id) }
+        if let pick = pool.randomElement() { return pick }
+        return styles.filter { !used.contains($0.id) }.randomElement() ?? styles.randomElement()!
+    }
 
     /// Draws the scene with the real photos as the reference for each face. Likeness comes first:
     /// the head is a faithful, detailed caricature portrait, and only the rest takes on the style.
@@ -204,7 +290,7 @@ enum CloudImage {
         let body: [String: Any] = [
             "model": model,
             "modalities": ["image", "text"],
-            "image_config": ["aspect_ratio": shape],
+            "image_config": ["aspect_ratio": shape, "image_size": "2K"],
             "messages": [["role": "user", "content": content]],
             "usage": ["include": true],
         ]

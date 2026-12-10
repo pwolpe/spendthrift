@@ -146,37 +146,36 @@ private struct ReviewRow: View {
             VStack(spacing: 0) {
                 ForEach(Array(charges.prefix(shown).enumerated()), id: \.element.id) { index, t in
                     if index > 0 { Divider() }
-                    Button { store.showOriginal(of: t.id) } label: {
-                        HStack(spacing: 10) {
-                            Text(t.date.formatted(.dateTime.month(.abbreviated).day().year()))
-                                .font(Theme.mono(11.5))
-                                .frame(width: 92, alignment: .leading)
-                            Text(t.account).font(.callout).lineLimit(1)
-                                .frame(width: 150, alignment: .leading)
-                            Text(t.description)
-                                .font(Theme.mono(11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 8)
-                            Text(Money.format(abs(t.amount)))
-                                .font(Theme.mono(12, .medium))
-                                .foregroundStyle(t.amount < 0 ? Theme.good : .primary)
-                            Image(systemName: "doc.text.magnifyingglass").foregroundStyle(Theme.accent)
+                    HStack(spacing: 8) {
+                        Button { store.showOriginal(of: t.id) } label: {
+                            HStack(spacing: 10) {
+                                Text(t.date.formatted(.dateTime.month(.abbreviated).day().year()))
+                                    .font(Theme.mono(11.5))
+                                    .frame(width: 92, alignment: .leading)
+                                Text(t.account).font(.callout).lineLimit(1)
+                                    .frame(width: 150, alignment: .leading)
+                                Text(t.description)
+                                    .font(Theme.mono(11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 8)
+                                Text(Money.format(abs(t.amount)))
+                                    .font(Theme.mono(12, .medium))
+                                    .foregroundStyle(t.amount < 0 ? Theme.good : .primary)
+                                Image(systemName: "doc.text.magnifyingglass").foregroundStyle(Theme.accent)
+                            }
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.vertical, 6)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Show this charge in its original statement")
-                    // A group can hold different things (every wire reads alike): any one line can be named by itself.
-                    .overlay(alignment: .trailing) {
+                        .buttonStyle(.plain)
+                        .help("Show this charge in its original statement")
+                        // A group can hold different things (every wire reads alike): any one line can be named by itself.
                         if charges.count > 1 {
                             Button { separating = t.id } label: { Image(systemName: "pencil.line") }
                                 .buttonStyle(.borderless)
                                 .help("This one is something else: name just this line")
                                 .accessibilityLabel("Name just this line")
-                                .padding(.trailing, 26)
                                 .popover(isPresented: Binding(get: { separating == t.id }, set: { if !$0 { separating = nil } }), arrowEdge: .bottom) {
                                     PayeeEditor(charges: [t]) { separating = nil }
                                 }

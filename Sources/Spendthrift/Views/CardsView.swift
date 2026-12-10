@@ -298,6 +298,7 @@ struct CardsView: View {
                     EmptyState(title: "No cards yet", message: "Add a credit card's statements and it will have a page here.", art: "nothing")
                 } else {
                     table(cards)
+                    if cards.count >= 2 { walletBrief(cards) }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 18, alignment: .top)], alignment: .leading, spacing: 18) {
                         ForEach(cards) { card in tile(card) }
                     }
@@ -315,7 +316,9 @@ struct CardsView: View {
     /// The last twelve months across every card, in a line.
     @ViewBuilder private func table(_ cards: [CardEngine.Card]) -> some View {
         let fees = cards.reduce(0) { $0 + $1.feesPaid }, back = cards.reduce(0) { $0 + $1.creditsBack }
-        let waiting = cards.flatMap { card in card.findings.filter { $0.kind == .waiting || $0.kind == .wrongCard }.map { (card, $0) } }
+        let waiting = cards.flatMap { card in
+            card.findings.filter { $0.kind == .waiting || $0.kind == .wrongCard }.map { (id: "\(card.id.uuidString)|\($0.id)", card: card, finding: $0) }
+        }
         Card {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 34) {
@@ -328,12 +331,22 @@ struct CardsView: View {
                 if !waiting.isEmpty {
                     Divider()
                     Text("WORTH A LOOK NOW").font(Theme.mono(10.5, .bold)).tracking(1.2).foregroundStyle(.secondary)
-                    ForEach(Array(waiting.prefix(4)), id: \.1.id) { card, finding in
-                        FindingRow(finding: finding, card: card, namesCard: true)
+                    ForEach(Array(waiting.prefix(4)), id: \.id) { item in
+                        FindingRow(finding: item.finding, card: item.card, namesCard: true)
                     }
                 }
             }
         }
+    }
+
+    /// Grounded two-sentence wallet brief across all cards.
+    private func walletBrief(_ cards: [CardEngine.Card]) -> some View {
+        let payload: CardBrief.Payload = store.cached("wallet-brief|\(store.readsChecked)") {
+            let titles = Dictionary(uniqueKeysWithValues: cards.map { ($0.id, store.cardTitle($0.id)) })
+            return CardBrief.wallet(cards, titles: titles)
+        }
+        return BriefNote(cacheKey: "cards-wallet", basis: payload.basis, facts: payload.facts,
+                         fallback: payload.fallback, system: CardBrief.walletSystem, eyebrow: "The wallet", scrolls: scrolls)
     }
 
     private func tile(_ card: CardEngine.Card) -> some View {
@@ -418,6 +431,7 @@ struct CardPage: View {
             if let card = store.cardFacts().first(where: { $0.id == id }) {
                 VStack(alignment: .leading, spacing: 20) {
                     head(card)
+                    cardBrief(card)
                     if !card.findings.isEmpty { knowing(card) }
                     if !card.benefits.isEmpty { credits(card) }
                     costs(card)
@@ -435,9 +449,9 @@ struct CardPage: View {
         }
         .navigationTitle("Cards")
         // The Cards page may be opened before the Overview has worked the facts out in the background.
-        .task { await store.warmCardFacts() }
+        .task(id: store.revision) { await store.warmCardFacts() }
         // A credit that has just come gets its moment here, and is then no longer news.
-        .task(id: store.readsChecked) {
+        .task(id: "\(id.uuidString)|\(store.readsChecked)|\(store.revision)") {
             let fresh = store.creditArrivals().filter { $0.card.id == id }.map(\.credit.id)
             guard !fresh.isEmpty else { return }
             try? await Task.sleep(for: .seconds(4))
@@ -485,6 +499,15 @@ struct CardPage: View {
         if account.productByHand == true { return account.product?.isEmpty == false ? "You said which card this is." : "" }
         if account.product?.isEmpty == false { return "Named from its own statements." }
         return "Its statements do not say which card this is."
+    }
+
+    private func cardBrief(_ card: CardEngine.Card) -> some View {
+        let title = store.cardTitle(card.id)
+        let payload = store.cached("card-brief|\(card.id.uuidString)|\(title)") {
+            CardBrief.card(card, title: title)
+        }
+        return BriefNote(cacheKey: "card-\(card.id.uuidString)", basis: payload.basis, facts: payload.facts,
+                         fallback: payload.fallback, system: CardBrief.cardSystem, eyebrow: "The honest verdict", scrolls: scrolls)
     }
 
     private func knowing(_ card: CardEngine.Card) -> some View {

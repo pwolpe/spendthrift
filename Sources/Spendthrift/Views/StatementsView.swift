@@ -43,13 +43,27 @@ struct StatementsView: View {
         }
         .navigationTitle("Statements")
         .navigationSubtitle(all.isEmpty ? "" : (all.count == 1 ? "1 original" : "\(all.count) originals"))
-        .onAppear { follow() }
+        .onAppear {
+            validateSelection()
+            follow()
+        }
         .onChange(of: store.statementFocus) { follow() }
-        // The last statement of the account on screen was removed: back to the accounts.
-        .onChange(of: all.count) { if let account, files(of: account).isEmpty { self.account = nil } }
+        // Keep account/selected valid if a statement or account is removed (here or elsewhere).
+        .onChange(of: all.count) { validateSelection() }
         .onChange(of: account) { PageMemory.shared.statementsAccount = account }
         .onChange(of: selected) { PageMemory.shared.statementsSelected = selected }
         .onChange(of: search) { PageMemory.shared.statementsSearch = search }
+    }
+
+    private func validateSelection() {
+        guard let account else { return }
+        let mine = files(of: account)
+        if mine.isEmpty {
+            self.account = nil
+            self.selected = nil
+        } else if let sel = selected, !mine.contains(where: { $0.id == sel }) {
+            self.selected = mine.first?.id
+        }
     }
 
     /// Goes to the file that was asked for ("Open in Statements" on a charge).
@@ -167,7 +181,9 @@ struct StatementsView: View {
                 }
                 .listStyle(.sidebar)
                 .scrollContentBackground(.hidden)
-                .overlay { if shown.isEmpty { ContentUnavailableView.search(text: search) } }
+                .overlay {
+                    if shown.isEmpty, !search.isEmpty { ContentUnavailableView.search(text: search) }
+                }
             }
             .frame(width: 280)
             Divider()

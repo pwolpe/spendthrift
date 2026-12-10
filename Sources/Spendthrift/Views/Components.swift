@@ -489,6 +489,7 @@ struct EditableName: View {
     var cancel: () -> Void = {}
     @FocusState private var editing: Bool
     @State private var hovering = false
+    @State private var cancelled = false
 
     var body: some View {
         VStack(alignment: centered ? .center : .leading, spacing: 3) {
@@ -512,7 +513,14 @@ struct EditableName: View {
                             .multilineTextAlignment(centered ? .center : .leading)
                             .focused($editing)
                             .onSubmit { commit(); editing = false }
-                            .onExitCommand { cancel(); editing = false }
+                            .onExitCommand { cancelled = true; cancel(); editing = false }
+                            .onChange(of: editing) { was, now in
+                                if was && !now {
+                                    if cancelled { cancelled = false }
+                                    else if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { cancel() }
+                                    else { commit() }
+                                }
+                            }
                             .opacity(editing ? 1 : 0.011)
                     }
                     .overlay(alignment: .bottom) {
@@ -813,7 +821,10 @@ extension View {
     private func columnPointer<V: Plottable>(_ proxy: ChartProxy, as type: V.Type, hover: ((V?) -> Void)?, tap: @escaping (V) -> Void) -> some View {
         GeometryReader { geo in
             let label = { (point: CGPoint) -> V? in
-                proxy.plotFrame.map { geo[$0] }.flatMap { proxy.value(atX: point.x - $0.origin.x, as: V.self) }
+                guard let plotAnchor = proxy.plotFrame else { return nil }
+                let frame = geo[plotAnchor]
+                guard frame.contains(point) else { return nil }
+                return proxy.value(atX: point.x - frame.origin.x, as: V.self)
             }
             Rectangle().fill(.clear).contentShape(Rectangle())
                 .onContinuousHover { phase in
@@ -1036,5 +1047,71 @@ struct AfterFirstFrame<Content: View>: View {
 
     var body: some View {
         if Boot.shared.drawn { content.transition(.opacity) }
+    }
+}
+
+/// A brief, grounded bookkeeper's note on a detail page (a payee, a card, bills & subscriptions).
+/// Shows the app's own offline summary immediately, then smoothly upgrades to cached or fresh AI prose
+/// whose every dollar amount and percentage has been verified against the app's own numbers.
+/// Any payee named in the note is a clickable link to its page.
+struct BriefNote: View {
+    private var store: BudgetStore { .shared }
+    let cacheKey: String
+    let basis: String
+    let facts: [String]
+    let fallback: String
+    let system: String
+    var eyebrow: String? = nil
+    var scrolls = true
+    @State private var written: String?
+
+    var body: some View {
+        let kept = store.keptRead(cacheKey, basis: basis)
+        let shown = kept ?? written ?? fallback
+        let isAI = kept != nil || written != nil
+        if !shown.isEmpty {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: isAI ? "sparkles" : "text.quote")
+                    .font(.callout)
+                    .foregroundStyle(isAI ? Theme.accent : .secondary)
+                    .padding(.top, 3)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let eyebrow {
+                        Text(eyebrow.uppercased())
+                            .font(Theme.mono(10, .bold))
+                            .tracking(1.1)
+                            .foregroundStyle(Theme.accent)
+                    }
+                    Text(PlaceLinker.link(shown))
+                        .font(.system(size: 16, design: .serif))
+                        .lineSpacing(3)
+                        .tint(Theme.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard let name = PlaceLinker.name(from: url) else { return .systemAction }
+                            store.showPlace(name)
+                            return .handled
+                        })
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.sheet, in: .rect(cornerRadius: 14, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.hairline) }
+            .contentTransition(.opacity)
+            .task(id: "\(cacheKey)|\(basis)") {
+                guard scrolls else { return }
+                if let ready = store.keptRead(cacheKey, basis: basis) {
+                    written = ready
+                    return
+                }
+                written = nil
+                guard CloudAI.isEnabled, !facts.isEmpty else { return }
+                let text = await store.read(cacheKey, basis: basis, facts: facts, system: system)
+                guard !Task.isCancelled, let text else { return }
+                withAnimation(.easeOut(duration: 0.3)) { written = text }
+            }
+        }
     }
 }
