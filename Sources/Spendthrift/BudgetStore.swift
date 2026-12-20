@@ -355,6 +355,7 @@ final class BudgetStore {
     // MARK: - Persistence
 
     func changed() {
+        library.edits = (library.edits ?? 0) + 1
         rebuild()
         scheduleSave()
     }

@@ -69,10 +69,24 @@ extension BudgetStore {
     /// A cheap fingerprint of the library: enough to say "nothing has changed since this was last
     /// checked" without working out the figures, which costs a tenth of a second the opening page
     /// does not have. Anything that could alter the figures alters one of these counts.
+    /// It is kept between launches, so every part must mean the same thing in the next one: not
+    /// `revision` (counts rebuilds since launch) nor `hashValue` (seeded afresh each launch).
     private var glance: String {
         let apartCount = library.accounts.reduce(0) { $0 + ($1.apart != nil ? 1 : 0) }
-        let compHash = library.compProfile?.hashValue ?? 0
-        return "\(library.entries.count)|\(library.merchants.count)|\(library.tidy?.changes.count ?? 0)|\(library.dismissedInsights.count)|\(library.sources?.count ?? 0)|\(apartCount)|\(Int(transactionsAmountSum))|\(revision)|\(compHash)"
+        return "\(library.entries.count)|\(library.merchants.count)|\(library.tidy?.changes.count ?? 0)|\(library.dismissedInsights.count)|\(library.sources?.count ?? 0)|\(apartCount)|\(Int(transactionsAmountSum))|\(library.edits ?? 0)|\(Self.fingerprint(of: library.compProfile))"
+    }
+
+    private static var compFingerprints: [Int: String] = [:]
+
+    /// The same profile gives the same string in every launch. Worked out once per profile per launch.
+    static func fingerprint(of profile: CompProfile?) -> String {
+        guard let profile else { return "-" }
+        if let hit = compFingerprints[profile.hashValue] { return hit }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let print = (try? encoder.encode(profile)).map { String(hash($0).prefix(16)) } ?? "?"
+        compFingerprints[profile.hashValue] = print
+        return print
     }
 
     /// The sentences shown last time, if the library looks untouched since they were checked against

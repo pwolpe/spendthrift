@@ -76,6 +76,9 @@ struct Library: Codable {
     var reads: [String: String]?
     /// When each of `reads` was written, so the oldest are the ones let go.
     var readTimes: [String: Date]?
+    /// How many changes have been made to the library, ever. Kept on disk so a fingerprint taken in
+    /// one launch still means the same thing in the next (the in-memory rebuild count starts over).
+    var edits: Int?
     /// Trips and events the app noticed, and which data they were worked out from.
     var stories: [Story]?
     var storiesBasis: String?
@@ -128,6 +131,7 @@ struct Library: Codable {
         tidy = try? c.decodeIfPresent(TidyBook.self, forKey: .tidy)
         reads = try? c.decodeIfPresent([String: String].self, forKey: .reads)
         readTimes = try? c.decodeIfPresent([String: Date].self, forKey: .readTimes)
+        edits = try? c.decodeIfPresent(Int.self, forKey: .edits)
         stories = decodeLossyArray(.stories)
         storiesBasis = try? c.decodeIfPresent(String.self, forKey: .storiesBasis)
         storyYears = try? c.decodeIfPresent([String: String].self, forKey: .storyYears)

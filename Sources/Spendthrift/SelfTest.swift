@@ -1310,7 +1310,7 @@ enum SelfTest {
         check("library: two accounts with one id become one", lib?.accounts.filter { $0.id.uuidString == a }.count == 1 && lib?.accounts.count == 2)
         let doubled = lib.map { Dictionary($0.accounts.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }) }
         check("library: looking accounts up by id cannot fail", doubled?.count == lib?.accounts.count)
-        check("library: a new stored field must be added to the decoder (26 today)", Mirror(reflecting: Library()).children.count == 26)
+        check("library: a new stored field must be added to the decoder (27 today)", Mirror(reflecting: Library()).children.count == 27)
 
         // CompProfile & TaxEngine deterministic checks.
         var compLib = Library()
@@ -1328,6 +1328,14 @@ enum SelfTest {
               compRoundTrip?.compProfile == compLib.compProfile
               && compRoundTrip?.compProfile?.comp(forYear: 2025).comp.cashBonus == 10_000
               && compRoundTrip?.compProfile?.comp(forYear: 2026).comp.cashBonus == 15_000)
+        // The fingerprint kept between launches comes from the profile's contents alone (hashValue
+        // is seeded afresh each launch, so a saved read would never match and the page would shift).
+        let sortedEncoder = JSONEncoder(); sortedEncoder.outputFormatting = .sortedKeys
+        let compBytes = (try? sortedEncoder.encode(compLib.compProfile)).map { String(BudgetStore.hash($0).prefix(16)) }
+        check("comp profile: its kept fingerprint is the same in every launch",
+              BudgetStore.fingerprint(of: compLib.compProfile) == compBytes
+              && BudgetStore.fingerprint(of: compRoundTrip?.compProfile) == compBytes
+              && BudgetStore.fingerprint(of: nil) == "-")
 
         let nycHigh = TaxEngine.estimate(gross: 500_000, status: .marriedJoint, jurisdiction: .nyc, taxYear: 2026)
         let nycBase = TaxEngine.estimate(gross: 150_000, status: .marriedJoint, jurisdiction: .nyc, taxYear: 2026)
