@@ -14,6 +14,8 @@ enum Huncher {
         /// "2026-02-03 $3,800.00 out", newest first.
         let charges: [String]
         let count: Int
+        /// Local clues found across other accounts (equal-and-opposite transfers, refunds, trips).
+        let clues: [String]
     }
 
     static func guess(_ subjects: [Subject], notes: [String]) async -> [String: (text: String, category: Category?)] {
@@ -45,7 +47,8 @@ enum Huncher {
         """
         var lines: [String] = []
         for (i, s) in subjects.enumerated() {
-            lines.append("\(i + 1). \(s.name) | statement line: \(Redactor.scrub(s.line)) | sorted as: \(s.category) | account: \(Redactor.accountLabel(s.account)) | \(s.count) in all | \(s.charges.joined(separator: "; "))")
+            let clueText = s.clues.isEmpty ? "" : " | local clues: \(s.clues.joined(separator: "; "))"
+            lines.append("\(i + 1). \(s.name) | statement line: \(Redactor.scrub(s.line)) | sorted as: \(s.category) | account: \(Redactor.accountLabel(s.account)) | \(s.count) in all | \(s.charges.joined(separator: "; "))\(clueText)")
         }
         let context = notes.isEmpty ? "" : "\n\nNotes the person has written about other things (context only):\n" + notes.joined(separator: "\n")
         let reply = await Timeout.run(90) {
@@ -157,5 +160,75 @@ enum WebLookup {
                                                   domain: LogoFinder.clean(result["website"] as? String))
         }
         return out
+    }
+}
+
+// MARK: - Inline AI Research ("Investigate")
+
+/// Researches a mystery charge inline using web search plus redacted local database clues
+/// (equal-and-opposite matches, nearby same-day charges, trips). Never sends account numbers or personal details.
+enum Investigator {
+    struct Finding: Equatable, Sendable {
+        let summary: String
+        let suggestedName: String?
+        let suggestedCategory: Category?
+        let confidence: String
+    }
+
+    static func research(
+        name: String,
+        statementText: String,
+        account: String,
+        charges: [String],
+        clues: [String],
+        nearby: [String],
+        notes: [String]
+    ) async -> Finding? {
+        let categories = Category.pickable.map(\.rawValue)
+        let system = """
+        You are Spendthrift's inline detective helping someone figure out what an unfamiliar bank or credit card \
+        transaction was. You have web search AND redacted clues from the person's own ledger (equal-and-opposite \
+        matches on other accounts, nearby same-day charges, active trips).
+
+        Use web search to look up cryptic merchant descriptors, card benefit credits, subscription amounts, or \
+        financial-platform charges (e.g. membership fees, rewards, card credits, local businesses). Combine that \
+        with any local clues (if there is an equal-and-opposite amount on another account within days, call out that \
+        it looks like a transfer or payment between accounts).
+
+        Reply with JSON only:
+        {"summary": "…", "name": "…", "category": "…", "confidence": "high|medium|low"}
+
+        - summary: 1 to 2 plain, specific sentences explaining what you found and why (under 220 characters, no markdown, no exclamation marks).
+        - name: tidy payee name under 40 characters (or keep the current name if already clean).
+        - category: exact match from this list when one fits: \(categories.joined(separator: "; ")).
+        - confidence: "high" when clearly identified or matched, "medium" for a strong educated guess, "low" when still uncertain.
+        """
+        var parts = [
+            "Payee: \(name)",
+            "Statement text: \(Redactor.scrub(statementText))",
+            "Account: \(Redactor.accountLabel(account))",
+            "Charges: \(charges.joined(separator: "; "))",
+        ]
+        if !clues.isEmpty { parts.append("Local database clues:\n- " + clues.joined(separator: "\n- ")) }
+        if !nearby.isEmpty { parts.append("Nearby charges (±2 days):\n- " + nearby.joined(separator: "\n- ")) }
+        if !notes.isEmpty { parts.append("User notes (context only):\n- " + notes.prefix(10).joined(separator: "\n- ")) }
+
+        let userPrompt = parts.joined(separator: "\n")
+        let reply = await Timeout.run(45) {
+            try? await CloudAI.complete(job: "Researching a charge", system: system, user: userPrompt,
+                                        json: true, maxTokens: 2_500, temperature: 0.2, timeout: 40, web: true)
+        }
+        guard let reply, let o = CloudAI.object(from: reply),
+              let rawSummary = (o["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawSummary.isEmpty else { return nil }
+        let rawName = (o["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suggestedName = (rawName?.isEmpty == false) ? String(rawName!.prefix(48)) : nil
+        let wantedCat = (o["category"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let category = Category.pickable.first {
+            $0.rawValue.caseInsensitiveCompare(wantedCat) == .orderedSame || $0.displayName.caseInsensitiveCompare(wantedCat) == .orderedSame
+        }
+        let conf = ((o["confidence"] as? String) ?? "medium").lowercased()
+        return Finding(summary: String(rawSummary.prefix(260)), suggestedName: suggestedName,
+                       suggestedCategory: category, confidence: conf)
     }
 }

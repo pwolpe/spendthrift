@@ -830,7 +830,7 @@ private struct Sheet: View {
 
     var body: some View {
         let page = UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 3, bottomTrailingRadius: 3, topTrailingRadius: 10, style: .continuous)
-        Button { if let source { store.browse(source) } else if missing { store.go(to: .accounts) } } label: {
+        Button { if let source { store.browse(source) } else if missing { store.go(to: .statements) } } label: {
             VStack(spacing: 5) {
                 ZStack {
                     if source != nil {

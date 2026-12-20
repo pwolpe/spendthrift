@@ -11,6 +11,8 @@ struct StatementsView: View {
     @State private var account: AccountChoice? = PageMemory.shared.statementsAccount
     @State private var selected: String? = PageMemory.shared.statementsSelected
     @State private var search = PageMemory.shared.statementsSearch
+    /// Expanded automatically when anything is missing or untied; collapsible when everything is caught up.
+    @State private var showsCoverageWhenClean = false
     /// False when rendered for a test snapshot.
     var scrolls = true
 
@@ -109,25 +111,9 @@ struct StatementsView: View {
                         OwnerSwitcher(selection: Bindable(store).statementsOwner, owners: owners)
                     }
                 }
+                DownloadsBanner()
                 StatementsDueCard()
-                if !store.missingStatements.isEmpty {
-                    let gaps = store.missingStatements
-                    let totalGaps = gaps.reduce(0) { $0 + $1.months.count }
-                    Card(padding: 16) {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "calendar.badge.exclamationmark").font(.title3).foregroundStyle(Theme.caution)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(totalGaps == 1 ? "One earlier statement looks missing" : "\(totalGaps) earlier statements look missing")
-                                    .font(.headline)
-                                Text(gaps.prefix(3).map(\.summary).joined(separator: " · ") + (gaps.count > 3 ? " · and \(gaps.count - 3) more" : ""))
-                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 8)
-                            Button("Add Files…") { store.presentOpenPanel() }
-                                .buttonStyle(.bordered)
-                        }
-                    }
-                }
+                statementHealthSection
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16, alignment: .top)], alignment: .leading, spacing: 16) {
                     ForEach(accounts) { a in
                         AccountTile(name: store.accountLabel(a.id), owner: a.owner, files: byAccount[a.id] ?? [],
@@ -154,6 +140,53 @@ struct StatementsView: View {
             .padding(28)
             .frame(maxWidth: 1040, alignment: .leading)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// Unified statement completeness: month-by-month coverage and card tie-out live right on Statements.
+    /// Shown automatically when anything is missing or untied; quietly collapsible when everything ties out.
+    @ViewBuilder
+    private var statementHealthSection: some View {
+        let missingCount = store.missingStatements.reduce(0) { $0 + $1.months.count }
+        let cardToFind = store.cardCoverage.reduce(0) { $0 + $1.toFind.count }
+        let cardNotAdded = store.cardCoverage.filter { $0.accounts.isEmpty && $0.uncoveredPayments > 0 }.count
+        let cardLoose = store.cardCoverage.reduce(0) { $0 + $1.unexplained.count }
+        let hasIssues = (missingCount + cardToFind + cardNotAdded + cardLoose) > 0
+        if hasIssues {
+            CoverageCard(owner: store.statementsOwner)
+            if !store.cardCoverage.isEmpty, store.statementsOwner == nil {
+                CardCoverageCard(coverage: store.cardCoverage)
+            }
+        } else if store.months.count > 1 {
+            VStack(alignment: .leading, spacing: 14) {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { showsCoverageWhenClean.toggle() }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.seal.fill").foregroundStyle(Theme.good)
+                        Text("Every statement is here and all cards tie out.")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text(showsCoverageWhenClean ? "Hide coverage" : "Show coverage grid")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                        Image(systemName: showsCoverageWhenClean ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Theme.good.opacity(0.07), in: .rect(cornerRadius: 11, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showsCoverageWhenClean {
+                    CoverageCard(owner: store.statementsOwner)
+                    if !store.cardCoverage.isEmpty, store.statementsOwner == nil {
+                        CardCoverageCard(coverage: store.cardCoverage)
+                    }
+                }
+            }
         }
     }
 

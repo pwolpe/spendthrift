@@ -513,24 +513,37 @@ struct ChargesView: View {
     }
 }
 
-/// Accounts and categories: the two things worth adjusting, on one page.
+/// Accounts, categories, and AI usage: configuration and transparency on one page.
 struct SetupView: View {
     private var store: BudgetStore { .shared }
+
+    private var currentTab: SidebarItem {
+        switch store.selection {
+        case .categories: return .categories
+        case .aiUsage: return .aiUsage
+        default: return .accounts
+        }
+    }
 
     var body: some View {
         @Bindable var store = store
         VStack(spacing: 0) {
-            Picker("Show", selection: Binding(get: { store.selection == .categories ? SidebarItem.categories : .accounts },
+            Picker("Show", selection: Binding(get: { currentTab },
                                               set: { tab in if tab != store.selection { store.go(to: tab) } })) {
                 Text("Accounts").tag(SidebarItem.accounts)
                 Text("Categories").tag(SidebarItem.categories)
+                Text("AI Usage").tag(SidebarItem.aiUsage)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
             .controlSize(.large)
             .padding(.top, 14)
-            if store.selection == .categories { CategoriesView() } else { AccountsView() }
+            switch currentTab {
+            case .categories: CategoriesView()
+            case .aiUsage: AIUsageView()
+            default: AccountsView()
+            }
         }
         .navigationTitle("Setup")
     }

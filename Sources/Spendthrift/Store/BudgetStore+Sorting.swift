@@ -429,11 +429,13 @@ extension BudgetStore {
         let byKey = Dictionary(grouping: transactions, by: \.merchantKey)
         let subjects = waiting.prefix(60).map { item -> Huncher.Subject in
             let charges = (byKey[item.key] ?? []).sorted { $0.date > $1.date }
+            let localClues = ChargeDetective.promptClues(for: ChargeDetective.clues(for: charges, in: transactions, stories: stories, orders: orderRows))
             return Huncher.Subject(key: item.key, name: item.info.name, line: item.info.sample,
                                    category: item.info.category?.rawValue ?? "not sorted",
                                    account: charges.first?.account ?? "",
                                    charges: charges.prefix(8).map { "\(DateParsing.iso.string(from: $0.date)) \(Money.format(abs($0.amount))) \($0.amount < 0 ? "in" : "out")" },
-                                   count: charges.count)
+                                   count: charges.count,
+                                   clues: localClues)
         }
         let guesses = await Huncher.guess(Array(subjects), notes: allNotes(limit: 25))
         guard !guesses.isEmpty else { return }

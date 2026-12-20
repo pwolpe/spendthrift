@@ -175,6 +175,8 @@ struct LedgerEntry: Codable, Identifiable, Hashable {
     var note: String?
     /// The statement file this line was read from (a `SourceFile` id), when the original was kept.
     var sourceID: String?
+    /// True when the person marked this charge as a one-off expense (excluded from Steady Burn on Means, still counted in total spending).
+    var oneOff: Bool?
 
     init(id: UUID = UUID(), accountID: UUID, date: String, description: String, amount: Double,
          bankCategory: String? = nil, merchantKey: String, override: Category? = nil) {
@@ -196,6 +198,7 @@ struct LedgerEntry: Codable, Identifiable, Hashable {
         override = try? c.decodeIfPresent(Category.self, forKey: .override)
         note = try? c.decodeIfPresent(String.self, forKey: .note)
         sourceID = try? c.decodeIfPresent(String.self, forKey: .sourceID)
+        oneOff = try? c.decodeIfPresent(Bool.self, forKey: .oneOff)
     }
 }
 
@@ -367,6 +370,8 @@ struct Transaction: Identifiable, Hashable {
     let isOverride: Bool
     /// What the person wrote about this charge, if anything.
     var note: String? = nil
+    /// True when marked as a one-off expense (excluded from Steady Burn on Means, still in total spending).
+    var isOneOff: Bool = false
 
     var isUnknown: Bool { category == .unsorted }
     var isTransfer: Bool { category == .transfer }
@@ -577,7 +582,7 @@ struct ImportReveal: Identifiable, Equatable {
 }
 
 enum SidebarItem: Hashable {
-    case overview, stories, places, cards, orders, apart, transactions, statements, review, categories, accounts
+    case overview, means, stories, places, cards, orders, apart, transactions, statements, review, categories, accounts, aiUsage
 }
 
 /// A charge whose original statement is being shown.

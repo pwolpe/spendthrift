@@ -73,17 +73,14 @@ enum Decisions {
                 continue
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 401 || status == 403 {
-                await CloudStatus.shared.note(error: .badKey)
-                return .fatal
-            }
-            if status == 402 {
-                await CloudStatus.shared.note(error: .outOfCredit)
+            if status == 401 || status == 402 || status == 403 {
+                await CloudStatus.shared.note(error: CloudAI.classifyError(status: status, data: data))
                 return .fatal
             }
             if status == 429 || status >= 500 { continue }
             guard status == 200, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let answers = object["answers"] as? [String: Any] else { return .failed }
+            await CloudStatus.shared.note(error: nil)
             CloudSpend.note(job: job, model: model, usage: object["usage"] as? [String: Any])
             return .answered(answers.compactMapValues { raw in
                 guard let raw = raw as? [String: Any] else { return nil }

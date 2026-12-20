@@ -48,6 +48,7 @@ extension BudgetStore {
         refreshOwnerIndex()
         let active = Set(accountOwners.map { $0.lowercased() })
         if let o = overviewOwner, !active.contains(o.lowercased()) { overviewOwner = nil }
+        if let o = meansOwner, !active.contains(o.lowercased()) { meansOwner = nil }
         if let o = cardsOwner, !active.contains(o.lowercased()) { cardsOwner = nil }
         if let o = statementsOwner, !active.contains(o.lowercased()) { statementsOwner = nil }
         if let o = transactionFilter.owner, !active.contains(o.lowercased()) { transactionFilter.owner = nil }

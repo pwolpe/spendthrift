@@ -61,31 +61,43 @@ your own OpenRouter key, and each is sent only what its job needs:
 | A paid check | The picture of that one page; only number, amount, payee and memo are asked for back |
 | Trips and things noticed | Your charges: payee, date, amount |
 | Questions and short notes | The question, and the figures the app already worked out |
-| The day's picture | One purchase (payee and total) and the cast's photos that ship with the app |
+| Investigating a charge *(only when clicked)* | That charge's text, date, amount, and any local clues found; optional web lookup |
+| The day's picture | One purchase (payee and total) and the cast's photos (shipped or your own in Settings) |
 
-Never sent: your name, address, account numbers, or the saved data file. The key is kept in a
+Never sent: your name, address, account numbers, W-2s or paystubs (parsed 100% locally with PDFKit), or the saved data file. The key is kept in a
 private file only your account can read. Beyond the models, the app fetches only pictures: a
 business's logo by its web address, and an Amazon product photo by its product number. There are no
 accounts, no analytics and no update checks. **Settings** has switches for reading statements and for web lookups of
-unfamiliar payees, and **Accounts** shows what every request cost.
+unfamiliar payees, and the toolbar spend pill (plus **Setup → AI Usage**) shows what every request cost over time.
 
 If OpenRouter cannot be reached, an import still finishes on the built-in rules, a banner says so,
 and the rest is picked up on the next try.
 
 ## What it shows
 
-- **The verdict**: what came in, what you lived on, taxes, and what was left, then again on your pay
-  alone.
-- **What changed and why**, in dollars that add up to the difference.
-- **Bills & Subscriptions**: what repeats, what it costs a year, what crept up, what may be forgotten.
+- **Overview**: total spending split into needs, choices and trips, **what changed and why** (in
+  dollars that add up to the difference), top categories, a month-by-month sparkline, and a corner
+  verdict linking straight to Means.
+- **Means**: whether you lived within your means, cleanly separated from taxes — ex-tax living cost
+  against after-tax cash comp (base, bonus and optional equity) via a local federal/FICA/state/city
+  tax estimator and local-only W-2/paystub PDF drop; steady burn (excluding trips and one-offs),
+  annual burn by calendar year, bonus stress-testing, and retirement portfolio equivalents.
+- **Double-Check & Transaction Detective**: uncertain charges surface automatic local clues
+  (equal-and-opposite cross-account transfers, refunds, Amazon order matches and echoes), with
+  1-click inline AI web investigation and Mail search.
+- **Bills & Subscriptions**: what repeats, what it costs a year, what crept up, what may be forgotten,
+  plus grounded AI briefs on payees, cards and bills.
 - **Trips & Events**, **Things noticed**, **Ways to save**, **Where to trim** (needs apart from wants),
-  and budgets that set themselves from your last six months.
+  Month-in-Review posters, and budgets that set themselves from your last six months.
 - **Payees that tidy themselves**: duplicates combined when the app is sure, each with an Undo.
 - **Amazon**: an order history matched to card charges, so "Amazon" becomes what was bought
   (`docs/amazon-refresh.md`).
-- **Statements**: every statement kept as it came, opened at the line a charge was read from.
-- **Ask**: questions in plain English, and instructions ("file Trader Joe's under Groceries") that
-  happen only after you confirm.
+- **Statements**: every statement kept as it came, opened at the line a charge was read from, with
+  missing-statement checks, bank links and card-payment tie-outs right on the same screen.
+- **AI Usage**: a quiet spend pill in the toolbar with a quick popover and a dedicated **Setup → AI Usage**
+  page showing daily/monthly spend, cost by feature, and model breakdown.
+- **Ask**: questions in plain English — including Means and what-if scenarios — and instructions
+  ("file Trader Joe's under Groceries") that happen only after you confirm.
 
 Everything shown leads somewhere: a figure opens the charges behind it, and **Back** returns.
 
@@ -117,8 +129,10 @@ the Mac, and accounts kept apart are not in it.
 | `Importing.swift`, `CSV.swift`, `PDFStatement.swift`, `Scans.swift` | Reading statements |
 | `Library.swift`, `Suggestions.swift` | The saved file, known businesses, and which payee a line is |
 | `Changes.swift`, `Recurring.swift`, `Budgets.swift`, `Savings.swift`, `Tidy.swift`, `Insights.swift` | Engines: transactions in, findings out |
-| `Ask.swift`, `AskChat.swift` | Questions answered from figures the app computes |
-| `Views/` | The screens; `Components.swift` holds the shared pieces |
+| `MeansEngine.swift`, `PayDocReader.swift` | Pure-Swift tax, cash-comp, burn and retirement engine, plus local-only W-2/paystub PDF reader |
+| `ChargeDetective.swift` | Local matcher for cross-account transfers, refunds, Amazon orders and charge echoes |
+| `Ask.swift`, `AskChat.swift` | Questions answered from figures the app computes (including Means and what-if queries) |
+| `Views/` | The screens (including `MeansView.swift` and `AIUsageView.swift`); `Components.swift` holds the shared pieces |
 | `SelfTest.swift` | The checks: rules, sums that must agree, and doing what a person would do |
 | `ModelBench.swift` | Which models to use, measured (`scripts/bench-models.sh`) |
 

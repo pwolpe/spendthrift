@@ -87,6 +87,7 @@ struct ContentView: View {
                             } else {
                                 switch store.selection ?? .overview {
                                 case .overview: OverviewView()
+                                case .means: MeansView()
                                 case .stories: StoriesView()
                                 case .places: PlacesView()
                                 case .cards: CardsView()
@@ -95,7 +96,7 @@ struct ContentView: View {
                                 case .transactions: TransactionsView()
                                 case .statements: StatementsView()
                                 case .review: ReviewView()
-                                case .categories, .accounts: SetupView()
+                                case .categories, .accounts, .aiUsage: SetupView()
                                 }
                             }
                         }
@@ -124,6 +125,9 @@ struct ContentView: View {
             .background(Theme.paper)
             .toolbar {
                 if !store.accounts.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        ToolbarSpendPill()
+                    }
                     ToolbarItem(placement: .primaryAction) {
                         Button {
                             withAnimation(.snappy(duration: 0.25)) { store.showsAsk.toggle() }
@@ -159,6 +163,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: Binding(get: { store.showsCheckIn }, set: { store.showsCheckIn = $0 })) {
             CheckInSheet().tint(Theme.accent)
+        }
+        .sheet(isPresented: Binding(get: { store.showsCompProfile }, set: { store.showsCompProfile = $0 })) {
+            CompProfileSheet(existing: store.compProfile).tint(Theme.accent)
         }
         // Once a month, when the banks have posted most statements: the check-in opens by itself.
         .task {
@@ -226,13 +233,14 @@ struct SidebarView: View {
         // The rows draw their own selection, in the app's ink blue rather than the Mac's accent color.
         let current: SidebarItem = {
             switch store.selection ?? .overview {
-            case .categories: return .accounts
+            case .categories, .aiUsage: return .accounts
             case let other: return other
             }
         }()
         List {
             Section {
                 SidebarRow(item: .overview, title: "Overview", symbol: "chart.pie.fill", current: current)
+                SidebarRow(item: .means, title: "Means", symbol: "scale.3d", current: current)
                 SidebarRow(item: .places, title: "Payees", symbol: "storefront.fill", current: current)
                 // Only there once a credit card's statements are.
                 if store.hasCards || store.selection == .cards {
@@ -253,21 +261,20 @@ struct SidebarView: View {
             // What everything above was worked out from: the place to check something, not to learn something.
             Section("The Record") {
                 SidebarRow(item: .transactions, title: "Transactions", symbol: "list.bullet.rectangle.portrait.fill", current: current)
-                // Show a badge only when statements are actually ready to download (not total kept file count).
+                // Badge combines statements ready to download plus missing / untied statement gaps.
                 let ready = Boot.shared.drawn ? store.statementsReadyCount : 0
+                let gaps = store.missingStatements.reduce(0) { $0 + $1.months.count }
+                    + store.cardCoverage.filter { $0.accounts.isEmpty && $0.uncoveredPayments > 0 }.count
+                    + store.cardCoverage.reduce(0) { $0 + $1.toFind.count }
                 SidebarRow(item: .statements, title: "Statements", symbol: "doc.text.magnifyingglass", current: current,
-                           count: ready, quiet: false)
+                           count: ready + gaps, quiet: false)
             }
             Section("Fine-Tune") {
                 // Only there when there is something to look at.
                 if !store.reviewItems.isEmpty || store.selection == .review {
                     SidebarRow(item: .review, title: "Double-Check", symbol: "checkmark.seal.fill", current: current, count: store.reviewItems.count)
                 }
-                // The count is statements that seem to be missing: the thing most worth noticing.
-                SidebarRow(item: .accounts, title: "Setup", symbol: "slider.horizontal.3", current: current,
-                           count: store.missingStatements.reduce(0) { $0 + $1.months.count }
-                               + store.cardCoverage.filter { $0.accounts.isEmpty && $0.uncoveredPayments > 0 }.count
-                               + store.cardCoverage.reduce(0) { $0 + $1.toFind.count })
+                SidebarRow(item: .accounts, title: "Setup", symbol: "slider.horizontal.3", current: current)
             }
         }
         .listStyle(.sidebar)

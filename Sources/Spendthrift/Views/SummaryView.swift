@@ -27,6 +27,8 @@ struct FlowHero: View {
     /// Cool slate-blue (asagi) for investment payouts so Earned Pay (pine green) and Investments
     /// read as clearly distinct inflow segments on the same bar.
     private static let investmentInColor = Color(red: 0.24, green: 0.48, blue: 0.62)
+    /// Lighter sage green (wakatake-tint) for after-tax cash bonus right beside base salary on Bar 1.
+    private static let bonusInColor = Color(red: 0.36, green: 0.62, blue: 0.48)
     /// Deep dusty madder for Needs so it stays legible with white labels in both light and dark mode
     /// while remaining visibly quieter than discretionary Choices.
     private static let needsColor = Color(red: 0.54, green: 0.33, blue: 0.35)
@@ -36,8 +38,16 @@ struct FlowHero: View {
         verdict(for: data, basis: .withInvestments, includeTaxes: true)
     }
 
-    static func verdict(for data: CashFlowData, basis: BudgetStore.IncomeBasis, includeTaxes: Bool = false) -> Verdict {
+    static func verdict(for data: CashFlowData, basis: BudgetStore.IncomeBasis, includeTaxes: Bool = false, profile: CompProfile? = nil) -> Verdict {
         switch basis {
+        case .cashComp:
+            let means = MeansAnalysis.build(data: data, profile: profile)
+            switch means.cashCompVerdict {
+            case .within: return .within
+            case .even: return .even
+            case .over: return .over
+            case .unknown: return .unknown
+            }
         case .withInvestments:
             guard data.totalIncome > 0.5 else { return .unknown }
             if abs(data.surplus) < data.totalIncome * 0.01 { return .even }
@@ -50,44 +60,50 @@ struct FlowHero: View {
         }
     }
 
-    /// Falls back to `+ Investments` only when there is no earned pay at all in the stretch but investments paid out.
     private var effectiveBasis: BudgetStore.IncomeBasis {
-        if store.overviewIncomeBasis == .payOnly, data.income <= 0.5, data.fromInvestments > 0.5 {
-            return .withInvestments
-        }
-        return store.overviewIncomeBasis
+        store.effectiveIncomeBasis(for: data)
     }
 
-    private var hasBasisChoice: Bool {
-        data.income > 0.5 && (data.fromInvestments > 0.5 || data.loanInterest > 0.5)
+    private var availableBases: [BudgetStore.IncomeBasis] {
+        store.availableIncomeBases(for: data)
     }
 
-    /// Always allow switching back to `Pay Only` if the user is currently in `+ Investments`.
     private var showBasisSwitcher: Bool {
-        hasBasisChoice || store.overviewIncomeBasis != .payOnly
+        availableBases.count > 1
     }
 
     var body: some View {
         @Bindable var store = store
         let basis = effectiveBasis
         let includeTaxes = store.payOnlyIncludesTaxes
+        let isCashComp = basis == .cashComp
         let isPayOnly = basis == .payOnly
-        let income = isPayOnly ? data.income : data.totalIncome
-        let verdict = Self.verdict(for: data, basis: basis, includeTaxes: includeTaxes)
+        let means = isCashComp ? store.meansAnalysis(for: data) : nil
+        let income = isCashComp ? (means?.afterTaxCashComp ?? 0) : (isPayOnly ? data.income : data.totalIncome)
+        let verdict = Self.verdict(for: data, basis: basis, includeTaxes: includeTaxes, profile: store.compProfile)
 
-        let taxRefund = max(0, -(isPayOnly ? (includeTaxes ? data.taxes : 0) : data.taxes))
-        let taxPaid = max(0, isPayOnly ? (includeTaxes ? data.taxes : 0) : data.taxes)
-        let inParts: [Part] = isPayOnly
-            ? [
-                Part(name: "Earned pay", shortName: "Pay", amount: data.income, color: Category.income.color),
-                Part(name: "Tax refund", shortName: "Tax refund", amount: taxRefund, color: Category.taxes.color),
-            ].filter { $0.amount > 0.5 }
-            : [
+        let taxRefund = max(0, -(isCashComp ? 0 : (isPayOnly ? (includeTaxes ? data.taxes : 0) : data.taxes)))
+        let taxPaid = max(0, isCashComp ? 0 : (isPayOnly ? (includeTaxes ? data.taxes : 0) : data.taxes))
+        let inParts: [Part] = {
+            if isCashComp, let m = means {
+                return [
+                    Part(name: "Base (after-tax)", shortName: "Base", amount: m.afterTaxBase, color: Category.income.color),
+                    Part(name: "Bonus (after-tax)", shortName: "Bonus", amount: m.afterTaxBonus, color: Self.bonusInColor),
+                ].filter { $0.amount > 0.5 }
+            }
+            if isPayOnly {
+                return [
+                    Part(name: "Earned pay", shortName: "Pay", amount: data.income, color: Category.income.color),
+                    Part(name: "Tax refund", shortName: "Tax refund", amount: taxRefund, color: Category.taxes.color),
+                ].filter { $0.amount > 0.5 }
+            }
+            return [
                 Part(name: "Earned pay", shortName: "Pay", amount: data.income, color: Category.income.color),
                 Part(name: "Unnamed deposits", shortName: "Deposits", amount: data.unsortedIn, color: Self.unsortedColor),
                 Part(name: "Investments", shortName: "Investments", amount: data.fromInvestments, color: Self.investmentInColor),
                 Part(name: "Tax refund", shortName: "Tax refund", amount: taxRefund, color: Category.taxes.color),
             ].filter { $0.amount > 0.5 }
+        }()
 
         // Keep living expenses first on the left of Bar 2 so they line up directly beneath Earned Pay on Bar 1.
         let splitLiving = data.spending > 0.5
@@ -106,26 +122,37 @@ struct FlowHero: View {
                      onTap: { store.stepInto(.spending) }),
             ]
 
-        let extraOutParts: [Part] = isPayOnly
-            ? [
-                Part(name: "Income taxes", shortName: "Taxes", amount: taxPaid, color: Category.taxes.color),
-            ]
-            : [
-                Part(name: "Income taxes", shortName: "Taxes", amount: taxPaid, color: Category.taxes.color),
-                Part(name: "Loan interest", shortName: "Interest", amount: max(0, data.loanInterest), color: Category.investmentLoan.color),
-            ]
+        let extraOutParts: [Part] = isCashComp
+            ? []
+            : (isPayOnly
+                ? [
+                    Part(name: "Income taxes", shortName: "Taxes", amount: taxPaid, color: Category.taxes.color),
+                ]
+                : [
+                    Part(name: "Income taxes", shortName: "Taxes", amount: taxPaid, color: Category.taxes.color),
+                    Part(name: "Loan interest", shortName: "Interest", amount: max(0, data.loanInterest), color: Category.investmentLoan.color),
+                ])
         let outParts = (livingParts + extraOutParts).filter { $0.amount > 0.5 }
 
         // Bar totals stay non-negative and match their segments: a net tax refund adds to Bar 1 instead of creating a negative Bar 2.
         let barIncome = income + taxRefund
-        let barUsed = max(0, (isPayOnly ? (data.spending + taxPaid) : (data.spending + taxPaid + max(0, data.loanInterest))))
-        let used = isPayOnly ? (data.spending + (includeTaxes ? data.taxes : 0)) : data.consumed
+        let barUsed = max(0, isCashComp ? data.spending : (isPayOnly ? (data.spending + taxPaid) : (data.spending + taxPaid + max(0, data.loanInterest))))
+        let used = isCashComp ? data.spending : (isPayOnly ? (data.spending + (includeTaxes ? data.taxes : 0)) : data.consumed)
         let gap = income - used
         let left = max(0, gap)
         let over = max(0, -gap)
 
         // Vertical drop-down guide(s) anchored directly to the top bar.
         let primaryGuide: BarGuide? = {
+            if isCashComp, let m = means {
+                if m.afterTaxBase > 0.5, m.afterTaxBonus > 0.5 {
+                    return BarGuide(amount: m.afterTaxBase, label: "Base \(Self.compact(m.afterTaxBase))", onPaySeam: true, emphasized: true)
+                }
+                if income > 0.5, used > income + 0.5 {
+                    return BarGuide(amount: income, label: "Cash comp \(Self.compact(income))", onPaySeam: false, emphasized: true)
+                }
+                return nil
+            }
             if isPayOnly {
                 guard income > 0.5, used > income + 0.5 else { return nil }
                 return BarGuide(amount: income, label: "Pay \(Self.compact(income))", onPaySeam: false, emphasized: true)
@@ -138,13 +165,19 @@ struct FlowHero: View {
             }
             return nil
         }()
-        let overflowGuide: BarGuide? = (!isPayOnly && data.income > 0.5 && data.fromInvestments > 0.5 && used > income + 0.5)
-            ? BarGuide(amount: income, label: "Came in \(Self.compact(income))", onPaySeam: false, emphasized: false)
-            : nil
+        let overflowGuide: BarGuide? = {
+            if isCashComp, let m = means, m.afterTaxBase > 0.5, m.afterTaxBonus > 0.5, used > income + 0.5 {
+                return BarGuide(amount: income, label: "Cash comp \(Self.compact(income))", onPaySeam: false, emphasized: false)
+            }
+            if !isPayOnly, !isCashComp, data.income > 0.5, data.fromInvestments > 0.5, used > income + 0.5 {
+                return BarGuide(amount: income, label: "Came in \(Self.compact(income))", onPaySeam: false, emphasized: false)
+            }
+            return nil
+        }()
 
         Card(padding: 22) {
             VStack(alignment: .leading, spacing: 16) {
-                // Eyebrow: exact stretch dates, optional partial-month toggle, and Pay Only / + Investments switch.
+                // Eyebrow: exact stretch dates, optional partial-month toggle, and income basis switch.
                 HStack(alignment: .center, spacing: 10) {
                     HStack(spacing: 6) {
                         Text(eyebrowText)
@@ -162,14 +195,14 @@ struct FlowHero: View {
                     }
                     Spacer(minLength: 8)
                     if showBasisSwitcher {
-                        Picker("Income", selection: $store.overviewIncomeBasis) {
-                            ForEach(BudgetStore.IncomeBasis.allCases) { Text($0.rawValue).tag($0) }
+                        Picker("Income", selection: Binding(get: { basis }, set: { store.overviewIncomeBasis = $0 })) {
+                            ForEach(availableBases) { Text($0.rawValue).tag($0) }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .controlSize(.small)
                         .fixedSize()
-                        .help("Compare spending against earned pay alone, or include dividends, interest and investment payouts")
+                        .help("Compare ex-tax spending against after-tax cash comp, measured bank pay, or all income including investment payouts")
                     }
                 }
 
@@ -177,14 +210,14 @@ struct FlowHero: View {
                 HStack(alignment: .center, spacing: 18) {
                     if verdict == .within || verdict == .over { SpotArt(name: verdict == .within ? "within" : "over", height: 92) }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(headline(verdict, isPayOnly: isPayOnly, gap: gap))
+                        Text(headline(verdict, basis: basis, gap: gap))
                             .font(.system(size: 26, weight: .bold, design: .serif))
                             .fixedSize(horizontal: false, vertical: true)
                         if data.monthSpan > 1, income > 0.5, used > 0.5 {
-                            paceLine(income: income, used: used, gap: gap, isPayOnly: isPayOnly)
+                            paceLine(income: income, used: used, gap: gap, basis: basis)
                         }
                         // The read a model wrote from these same figures, when there is one; else the sum in plain words.
-                        Text(written ?? sentence(verdict, isPayOnly: isPayOnly, gap: gap, income: income, includeTaxes: includeTaxes))
+                        Text(written ?? sentence(verdict, basis: basis, gap: gap, income: income, includeTaxes: includeTaxes, means: means))
                             .font(.body).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .contentTransition(.opacity)
@@ -194,14 +227,14 @@ struct FlowHero: View {
                     ZStack {
                         AfterFirstFrame {
                             switch verdict {
-                            case .within: Stamp(text: isPayOnly ? "UNDER PAY" : "WITHIN MEANS", color: Theme.good, size: 13)
+                            case .within: Stamp(text: isCashComp ? "UNDER CASH COMP" : (isPayOnly ? "UNDER PAY" : "WITHIN MEANS"), color: Theme.good, size: 13)
                             case .even: Stamp(text: "ABOUT EVEN", color: Theme.caution, size: 13)
-                            case .over: Stamp(text: isPayOnly ? "OVER PAY" : "OVER", color: Theme.spent, size: 13)
+                            case .over: Stamp(text: isCashComp ? "OVER CASH COMP" : (isPayOnly ? "OVER PAY" : "OVER"), color: Theme.spent, size: 13)
                             case .unknown: EmptyView()
                             }
                         }
                     }
-                    .frame(width: verdict == .unknown ? 0 : 172, height: 44)
+                    .frame(width: verdict == .unknown ? 0 : 186, height: 44)
                     .padding(.trailing, 6)
                     if let action {
                         Button(action: action) {
@@ -211,7 +244,7 @@ struct FlowHero: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("See all the money in and out")
+                        .help("Open the Means page")
                     }
                 }
                 .contentShape(Rectangle())
@@ -219,14 +252,14 @@ struct FlowHero: View {
 
                 if barUsed > 0.5 || barIncome > 0.5 {
                     pairedBars(
-                        inLabel: isPayOnly ? (taxRefund > 0.5 ? "PAY + REFUND" : "EARNED PAY") : "CAME IN",
-                        outLabel: isPayOnly ? (includeTaxes && taxPaid > 0.5 ? "SPENT + TAX" : "SPENDING") : "WENT OUT",
+                        inLabel: isCashComp ? "CASH COMP" : (isPayOnly ? (taxRefund > 0.5 ? "PAY + REFUND" : "EARNED PAY") : "CAME IN"),
+                        outLabel: isCashComp ? "EX-TAX SPEND" : (isPayOnly ? (includeTaxes && taxPaid > 0.5 ? "SPENT + TAX" : "SPENDING") : "WENT OUT"),
                         inParts: inParts,
                         outParts: outParts,
                         income: barIncome,
                         used: barUsed,
                         left: left,
-                        leftLabel: isPayOnly ? "Kept from pay" : "Left to keep",
+                        leftLabel: isCashComp ? "Left from cash comp" : (isPayOnly ? "Kept from pay" : "Left to keep"),
                         primaryGuide: primaryGuide,
                         overflowGuide: overflowGuide
                     )
@@ -238,11 +271,22 @@ struct FlowHero: View {
                         used: barUsed,
                         left: left,
                         over: over,
-                        isPayOnly: isPayOnly
+                        basis: basis
                     )
 
-                    // Optional tax-bills pill in Pay Only mode, since checking-account tax bills often come from investment gains.
-                    if isPayOnly, data.taxes > 0.5 {
+                    if isCashComp, let m = means, let p = m.profile {
+                        HStack(spacing: 8) {
+                            Text("Modeled after-tax cash comp: \(Money.format(m.comp.grossCashComp * m.scale, cents: false)) gross · \(p.jurisdiction.shortLabel) · \(Self.percent(m.cashCompBreakdown.effectiveRate)) eff. tax\(m.isProrated ? " (prorated \(m.monthSpan)/12 mo)" : ""). Excludes RSUs and investment payouts.")
+                                .font(.caption).foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 6)
+                            Button("Edit Profile") { store.showsCompProfile = true }
+                                .buttonStyle(.plain)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.accent)
+                                .fixedSize()
+                        }
+                    } else if isPayOnly, data.taxes > 0.5 {
                         HStack(spacing: 8) {
                             Button {
                                 withAnimation(.snappy(duration: 0.2)) { store.payOnlyIncludesTaxes.toggle() }
@@ -266,7 +310,7 @@ struct FlowHero: View {
                     } else if isPayOnly, data.fromInvestments > 0.5 {
                         Text("Excludes \(Money.format(data.fromInvestments, cents: false)) paid out by investments and all investment gains or losses.")
                             .font(.caption).foregroundStyle(.tertiary)
-                    } else if !isPayOnly {
+                    } else if !isPayOnly, !isCashComp {
                         payAloneCallout
                     }
 
@@ -283,18 +327,22 @@ struct FlowHero: View {
         return "\(base) · \(data.dateRangeLabel.uppercased())"
     }
 
-    private func paceLine(income: Double, used: Double, gap: Double, isPayOnly: Bool) -> some View {
+    private func paceLine(income: Double, used: Double, gap: Double, basis: BudgetStore.IncomeBasis) -> some View {
         let months = Double(data.monthSpan)
         let perMonthSpent = Money.format(used / months, cents: false)
         let perMonthIn = Money.format(income / months, cents: false)
         let perMonthGap = Money.format(abs(gap) / months, cents: false)
         let share = Self.percent(abs(gap) / income)
-        let label = isPayOnly ? "pay" : "income"
+        let label: String = switch basis {
+        case .cashComp: "after-tax cash comp"
+        case .payOnly: "pay"
+        case .withInvestments: "income"
+        }
         return HStack(spacing: 6) {
             Text("\(perMonthSpent)/mo spent vs. \(perMonthIn)/mo \(label)")
                 .font(.callout.weight(.medium)).monospacedDigit()
             Text("·").foregroundStyle(.tertiary)
-            Text(gap >= 0 ? "+\(perMonthGap)/mo cushion (\(share) kept)" : "−\(perMonthGap)/mo over \(label) (\(share))")
+            Text(gap >= 0 ? "+\(perMonthGap)/mo cushion (\(share) kept)" : "−\(perMonthGap)/mo over \(basis == .cashComp ? "cash comp" : label) (\(share))")
                 .font(.callout.weight(.semibold)).monospacedDigit()
                 .foregroundStyle(gap >= 0 ? Theme.good : Theme.spent)
         }
@@ -312,7 +360,7 @@ struct FlowHero: View {
                 HStack(spacing: 10) {
                     if hasMissing {
                         Button("\(data.missingStatementCount) \(data.missingStatementCount == 1 ? "statement" : "statements") missing in this stretch") {
-                            store.go(to: .accounts)
+                            store.go(to: .statements)
                         }
                         .buttonStyle(.plain).foregroundStyle(Theme.caution)
                     }
@@ -326,7 +374,7 @@ struct FlowHero: View {
                     if hasUncovered {
                         if hasMissing || hasUnsorted { Text("·").foregroundStyle(.tertiary) }
                         Button("\(Money.format(data.uncoveredCards, cents: false)) paid to cards without statements") {
-                            store.go(to: .accounts)
+                            store.go(to: .statements)
                         }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                     }
@@ -338,30 +386,49 @@ struct FlowHero: View {
         }
     }
 
-    private func headline(_ verdict: Verdict, isPayOnly: Bool, gap: Double) -> String {
-        if isPayOnly {
+    private func headline(_ verdict: Verdict, basis: BudgetStore.IncomeBasis, gap: Double) -> String {
+        switch basis {
+        case .cashComp:
+            switch verdict {
+            case .within: return "You lived within your cash comp"
+            case .even: return "You lived on about your after-tax cash comp"
+            case .over: return "You spent \(Money.format(-gap, cents: false)) more than your cash comp"
+            case .unknown: return data.spending > 0.5 ? "\(Money.format(data.spending, cents: false)) spent so far" : "Nothing here yet"
+            }
+        case .payOnly:
             switch verdict {
             case .within: return "You spent less than your pay"
             case .even: return "You lived on about what your pay brought in"
             case .over: return "You spent \(Money.format(-gap, cents: false)) more than your pay"
             case .unknown: return data.spending > 0.5 ? "\(Money.format(data.spending, cents: false)) spent so far" : "Nothing here yet"
             }
-        }
-        switch verdict {
-        case .within: return "You lived within your income"
-        case .even: return "You lived on about what you took home"
-        case .over: return "You lived on \(Money.format(-data.surplus, cents: false)) more than you took home"
-        case .unknown: return data.spending > 0.5 ? "\(Money.format(data.spending, cents: false)) spent so far" : "Nothing here yet"
+        case .withInvestments:
+            switch verdict {
+            case .within: return "You lived within your income"
+            case .even: return "You lived on about what you took home"
+            case .over: return "You lived on \(Money.format(-data.surplus, cents: false)) more than you took home"
+            case .unknown: return data.spending > 0.5 ? "\(Money.format(data.spending, cents: false)) spent so far" : "Nothing here yet"
+            }
         }
     }
 
     /// The sum, in words: what came in against what was lived on.
-    private func sentence(_ verdict: Verdict, isPayOnly: Bool, gap: Double, income: Double, includeTaxes: Bool) -> String {
+    private func sentence(_ verdict: Verdict, basis: BudgetStore.IncomeBasis, gap: Double, income: Double, includeTaxes: Bool, means: MeansAnalysis?) -> String {
         let money = { (v: Double) in Money.format(v, cents: false) }
         guard verdict != .unknown else {
-            return "No \(isPayOnly ? "earned pay" : "income") has shown up for \(data.period == .last12 ? "the last 12 months" : data.title) yet, so there is nothing to measure it against."
+            return "No \(basis == .payOnly ? "earned pay" : "income") has shown up for \(data.period == .last12 ? "the last 12 months" : data.title) yet, so there is nothing to measure it against."
         }
-        if isPayOnly {
+        switch basis {
+        case .cashComp:
+            let base: String = switch verdict {
+            case .within: "\(money(gap)) of your after-tax cash comp was left after everything you lived on (ex-taxes)."
+            case .even: "Your after-tax cash comp and ex-tax living cost were about even."
+            default: "You lived on \(money(-gap)) more than your after-tax cash comp (ex-taxes)."
+            }
+            let trips = data.storySpending > 0.5 ? " Trips & events were \(money(data.storySpending))." : ""
+            let rsu = (means?.afterTaxRSUVests ?? 0) > 0.5 ? " Net-settled RSUs and investment payouts sit on top of this." : ""
+            return base + trips + rsu
+        case .payOnly:
             let taxNote = includeTaxes && data.taxes > 0.5 ? " and extra tax bills" : ""
             let base: String = switch verdict {
             case .within: "\(money(gap)) of your pay was left after everything you lived on\(taxNote)."
@@ -371,14 +438,14 @@ struct FlowHero: View {
             let trips = data.storySpending > 0.5 ? " Trips & events were \(money(data.storySpending))." : ""
             let invested = data.built > 0.5 ? " Money you invested is never counted as spending." : ""
             return base + trips + invested
+        case .withInvestments:
+            let text: String = switch verdict {
+            case .within: "\(money(data.surplus)) was left after taxes and everything you lived on."
+            case .even: "What came in and what went out were about even."
+            default: "You lived on \(money(-data.surplus)) more than came in."
+            }
+            return text + (data.built > 0.5 ? " Money you invested is never counted as spending." : "")
         }
-        // The conclusion only: every figure is printed just beneath.
-        let text: String = switch verdict {
-        case .within: "\(money(data.surplus)) was left after taxes and everything you lived on."
-        case .even: "What came in and what went out were about even."
-        default: "You lived on \(money(-data.surplus)) more than came in."
-        }
-        return text + (data.built > 0.5 ? " Money you invested is never counted as spending." : "")
     }
 
     private struct BarGuide {
@@ -698,9 +765,19 @@ struct FlowHero: View {
         used: Double,
         left: Double,
         over: Double,
-        isPayOnly: Bool
+        basis: BudgetStore.IncomeBasis
     ) -> some View {
         let pctBase = income > 0.5 ? income : used
+        let leftTitle: String = switch basis {
+        case .cashComp: "Left from cash comp"
+        case .payOnly: "Kept from pay"
+        case .withInvestments: "Left to keep"
+        }
+        let overTitle: String = switch basis {
+        case .cashComp: "Over cash comp"
+        case .payOnly: "Over pay"
+        case .withInvestments: "Over income"
+        }
         VStack(alignment: .leading, spacing: 8) {
             if inParts.count > 1 {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -727,12 +804,12 @@ struct FlowHero: View {
                                    share: pctBase > 0.5 ? part.amount / pctBase : nil, onTap: part.onTap)
                     }
                     if left > 0.5 {
-                        legendItem(name: isPayOnly ? "Kept from pay" : "Left to keep",
+                        legendItem(name: leftTitle,
                                    amount: left, color: Theme.goldDeep, outlined: true,
                                    share: income > 0.5 ? left / income : nil)
                     } else if income > 0.5, over > 0.5 {
                         HStack(spacing: 4) {
-                            Text(isPayOnly ? "Over pay" : "Over income")
+                            Text(overTitle)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(Theme.spent)
                             Text(Money.format(over, cents: false))

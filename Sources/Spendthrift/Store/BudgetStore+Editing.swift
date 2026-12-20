@@ -379,6 +379,153 @@ extension BudgetStore {
         for i in library.entries.indices where library.entries[i].override == old { library.entries[i].override = new }
     }
 
+    /// Marks or unmarks a single charge as a one-off expense (excluded from Steady Burn on Means, still counted in total spending).
+    func setOneOff(_ id: UUID, to value: Bool) {
+        guard let i = library.entries.firstIndex(where: { $0.id == id }) else { return }
+        let previous = library.entries[i].oneOff == true
+        guard previous != value else { return }
+        library.entries[i].oneOff = value ? true : nil
+        changed()
+        showToast(value ? "Marked as one-off (excluded from Steady Burn)" : "Included in Steady Burn again",
+                  symbol: value ? "sparkles" : "arrow.uturn.backward") { [weak self] in
+            self?.setOneOff(id, to: previous)
+        }
+    }
+
+    // MARK: - Charge Detective & Inline AI Research
+
+    /// Local offline clues (equal-and-opposite transfers, refunds, Amazon orders, trips) for one transaction.
+    func clues(for charge: Transaction) -> [ChargeDetective.Clue] {
+        cached("clues-tx|\(charge.id.uuidString)") {
+            ChargeDetective.clues(for: charge, in: transactions, stories: stories, orders: orderRows)
+        }
+    }
+
+    /// Local offline clues aggregated across a payee's charges (for Double-Check rows).
+    func clues(forKey key: String) -> [ChargeDetective.Clue] {
+        cached("clues-key|\(key)") {
+            ChargeDetective.clues(for: charges(withKey: key), in: transactions, stories: stories, orders: orderRows)
+        }
+    }
+
+    /// Marks two matched equal-and-opposite transactions as `Payments & Transfers` in one click (with Undo).
+    /// Uses a per-charge override when a payee has other unrelated charges, or files the whole payee when it's a single transfer payee.
+    func markAsTransferPair(_ a: Transaction, _ b: Transaction) {
+        let prevOverrides: [(UUID, Category?)] = [a.id, b.id].compactMap { id in
+            library.entries.first(where: { $0.id == id }).map { (id, $0.override) }
+        }
+        let prevMerchants: [(String, Category?, MerchantInfo.Source, Bool)] = Set([a.merchantKey, b.merchantKey]).compactMap { k in
+            library.merchants[k].map { (k, $0.category, $0.source, $0.confirmed) }
+        }
+
+        for t in [a, b] {
+            let siblings = charges(withKey: t.merchantKey)
+            if siblings.count <= 1 {
+                library.merchants[t.merchantKey]?.category = .transfer
+                library.merchants[t.merchantKey]?.source = .user
+                library.merchants[t.merchantKey]?.confirmed = true
+                if let idx = library.entries.firstIndex(where: { $0.id == t.id }) {
+                    library.entries[idx].override = nil
+                }
+            } else if let idx = library.entries.firstIndex(where: { $0.id == t.id }) {
+                library.entries[idx].override = .transfer
+            }
+        }
+        withAnimation(.snappy) { changed() }
+        showToast("Marked both sides (\(Money.format(abs(a.amount)))) as Payments & Transfers.", symbol: "arrow.left.arrow.right") { [weak self] in
+            guard let self else { return }
+            for (id, prev) in prevOverrides {
+                if let idx = self.library.entries.firstIndex(where: { $0.id == id }) {
+                    self.library.entries[idx].override = prev
+                }
+            }
+            for (k, cat, src, conf) in prevMerchants {
+                self.library.merchants[k]?.category = cat
+                self.library.merchants[k]?.source = src
+                self.library.merchants[k]?.confirmed = conf
+            }
+            withAnimation(.snappy) { self.changed() }
+        }
+    }
+
+    /// Researches a Double-Check payee inline with web search + redacted local clues.
+    @discardableResult
+    func investigate(key: String) async -> Investigator.Finding? {
+        guard CloudAI.isEnabled, let info = library.merchants[key], !investigating.contains(key) else { return nil }
+        investigating.insert(key)
+        defer { investigating.remove(key) }
+        let list = charges(withKey: key)
+        let localClues = ChargeDetective.promptClues(for: clues(forKey: key))
+        let nearby = list.first.map { ChargeDetective.nearbyContext(for: $0, in: transactions) } ?? []
+        let formatted = list.prefix(6).map { "\(DateParsing.iso.string(from: $0.date)) \(Money.format(abs($0.amount))) \($0.amount < 0 ? "in" : "out")" }
+        guard let finding = await Investigator.research(
+            name: info.name,
+            statementText: info.sample,
+            account: list.first?.account ?? "",
+            charges: formatted,
+            clues: localClues,
+            nearby: nearby,
+            notes: allNotes(limit: 15)
+        ) else { return nil }
+        investigations[key] = finding
+        return finding
+    }
+
+    /// Researches a single transaction inline (from TransactionInspector) with web search + local clues.
+    @discardableResult
+    func investigate(charge: Transaction) async -> Investigator.Finding? {
+        let token = charge.id.uuidString
+        guard CloudAI.isEnabled, !investigating.contains(token) else { return nil }
+        investigating.insert(token)
+        defer { investigating.remove(token) }
+        let localClues = ChargeDetective.promptClues(for: clues(for: charge))
+        let nearby = ChargeDetective.nearbyContext(for: charge, in: transactions)
+        let line = "\(DateParsing.iso.string(from: charge.date)) \(Money.format(abs(charge.amount))) \(charge.amount < 0 ? "in" : "out")"
+        guard let finding = await Investigator.research(
+            name: charge.merchant,
+            statementText: charge.description,
+            account: charge.account,
+            charges: [line],
+            clues: localClues,
+            nearby: nearby,
+            notes: allNotes(limit: 15)
+        ) else { return nil }
+        investigations[token] = finding
+        return finding
+    }
+
+    /// Applies an AI Investigator finding to a whole payee (renaming if improved, filing category, confirming).
+    func applyInvestigation(_ finding: Investigator.Finding, toKey key: String) {
+        guard let info = library.merchants[key] else { return }
+        let oldName = info.name
+        if let newName = finding.suggestedName, !newName.isEmpty, newName != oldName {
+            library.merchants[key]?.name = newName
+            placeRenamed(from: oldName, to: newName)
+        }
+        if let cat = finding.suggestedCategory {
+            library.merchants[key]?.category = cat
+            library.merchants[key]?.source = .user
+            library.merchants[key]?.confirmed = true
+        }
+        investigations[key] = nil
+        withAnimation(.snappy) { changed() }
+        learnFromCorrection()
+        let finalName = library.merchants[key]?.name ?? oldName
+        let finalCat = finding.suggestedCategory?.displayName ?? info.category?.displayName ?? "sorted"
+        showToast("Filed \(finalName) under \(finalCat).", symbol: "checkmark.circle.fill")
+    }
+
+    /// Applies an AI Investigator finding to a single transaction (override if payee has other charges, or whole payee if solo).
+    func applyInvestigation(_ finding: Investigator.Finding, toCharge charge: Transaction) {
+        let siblings = charges(withKey: charge.merchantKey)
+        if siblings.count <= 1 {
+            applyInvestigation(finding, toKey: charge.merchantKey)
+        } else if let cat = finding.suggestedCategory {
+            setCategory(cat, for: [charge.id], wholePlace: false)
+        }
+        investigations[charge.id.uuidString] = nil
+    }
+
     /// All-time totals per category, for the Categories screen.
     func categorySummary() -> [(category: Category, total: Double, count: Int)] {
         let groups = Dictionary(grouping: transactions, by: \.category)

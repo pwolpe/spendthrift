@@ -43,6 +43,10 @@ enum ChatAnalyst {
         var groupBy = "none"
         var measure = "total"
         var top = 12
+        /// For `source == "means"`: optional calendar year (nil = last 12 months), bonus stress percent (e.g. 70 for -30%), and monthly spending delta.
+        var meansYear: Int?
+        var bonusPercent: Double?
+        var monthlySpendDelta: Double?
 
         init(_ o: [String: Any]) {
             name = (o["name"] as? String) ?? name
@@ -75,6 +79,11 @@ enum ChatAnalyst {
             minAmount = f["min_amount"] as? Double ?? (f["min_amount"] as? Int).map(Double.init)
             maxAmount = f["max_amount"] as? Double ?? (f["max_amount"] as? Int).map(Double.init)
             direction = ((f["direction"] as? String) ?? direction).lowercased()
+            meansYear = (o["year"] as? Int) ?? (f["year"] as? Int)
+            bonusPercent = (o["bonus_percent"] as? Double) ?? (o["bonus_percent"] as? Int).map(Double.init)
+                ?? (f["bonus_percent"] as? Double) ?? (f["bonus_percent"] as? Int).map(Double.init)
+            monthlySpendDelta = (o["monthly_spend_delta"] as? Double) ?? (o["monthly_spend_delta"] as? Int).map(Double.init)
+                ?? (f["monthly_spend_delta"] as? Double) ?? (f["monthly_spend_delta"] as? Int).map(Double.init)
         }
     }
 
@@ -143,7 +152,26 @@ enum ChatAnalyst {
         payee in a category; {"action": {"type": "rename", "payee": "...", "name": "..."}} to rename a payee; \
         {"action": {"type": "combine", "payee": "...", "into": "..."}} when they say two payees are the same. Use the payee's \
         name as the person wrote it; the app finds the match. Only these three. Anything else is a question.
-        """ + itemsPrompt(store: store) + screenPrompt(store: store)
+        """ + itemsPrompt(store: store) + meansPrompt(store: store) + screenPrompt(store: store)
+    }
+
+    /// Means & What-If query capability: lets Ask compute multi-year burn, bonus stress tests, and retirement targets in code.
+    @MainActor
+    private static func meansPrompt(store: BudgetStore) -> String {
+        let compNote = store.hasCompProfile
+            ? "The person has a Comp & Tax Profile configured (after-tax base, cash bonus, optional RSUs)."
+            : "The person has not set a Comp & Tax Profile (measured bank pay is used)."
+        return """
+
+
+        There is also a MEANS ENGINE ("source": "means") for questions about living within means, ex-tax burn, \
+        steady burn (excluding trips and one-offs), savings rate by year, retirement portfolio needed, investment \
+        payout coverage, or bonus/spending what-if scenarios. \(compNote)
+        With source "means":
+        - measure: "summary" (last 12 months or a specific "year"), "by_year" (every calendar year's burn, means, and savings rate), \
+        or "stress_test" (what-if with "bonus_percent" like 70 for a 30% bonus cut or 0 for base-only, and/or "monthly_spend_delta" like -1000 for cutting $1,000/mo).
+        - year: optional 4-digit integer (omit for Last 12 Months).
+        """
     }
 
     /// What the person has in front of them, so "here", "this year" and "these" mean something.
@@ -174,6 +202,107 @@ enum ChatAnalyst {
         var ofItems = false
         var flip = false
         var isAverage = false
+        var details: [String: String] = [:]
+    }
+
+    /// Pure-Swift Means & What-If computation for `"source": "means"` queries.
+    @MainActor
+    private static func computeMeans(_ q: Query, store: BudgetStore) -> Computed {
+        let money = { (v: Double) in Money.format(v) }
+        let p = store.compProfile ?? CompProfile()
+
+        if q.measure == "by_year" {
+            let multi = MultiYearMeans.build(store: store, owner: q.owner)
+            let groups = multi.rows.map { row in
+                ("\(row.year)\(row.isPartial ? " (annualized)" : "")", row.annualizedSpending, row.months, Category?.none)
+            }
+            var details: [String: String] = [
+                "average_annual_burn": money(multi.averageAnnualBurn),
+                "average_steady_burn": money(multi.averageAnnualSteady),
+            ]
+            for row in multi.rows {
+                let rate = row.means > 0.5 ? FlowHero.percent(row.savingsRate) : "n/a"
+                details["year_\(row.year)"] = "burn \(money(row.annualizedSpending))/yr, means \(money(row.means)), surplus \(money(row.gap)), savings rate \(rate)"
+            }
+            return Computed(name: q.name, total: multi.averageAnnualBurn, count: multi.rows.count,
+                            groups: groups, transactions: [], isMoney: true, details: details)
+        }
+
+        let period: ReportPeriod = q.meansYear.map(ReportPeriod.year) ?? .last12
+        let data = CashFlowData(store: store, period: period, owner: q.owner)
+        let m = store.meansAnalysis(for: data)
+
+        if q.measure == "stress_test" || q.bonusPercent != nil || q.monthlySpendDelta != nil {
+            let frac = (q.bonusPercent ?? 100.0) / 100.0
+            let deltaAnnual = (q.monthlySpendDelta ?? 0) * 12.0
+            let stressed = m.stressTest(bonusFraction: frac)
+            let baseMeans = m.hasCompProfile ? stressed.afterTaxCashComp : data.income
+            let adjustedPeriodSpend = max(0, m.periodSpending + deltaAnnual * m.scale)
+            let adjustedAnnualBurn = max(0, m.annualizedSpending + deltaAnnual)
+            let gap = baseMeans - adjustedPeriodSpend
+            let rate = baseMeans > 0.5 ? gap / baseMeans : 0
+            let newPortfolio = MeansAnalysis.capitalEquivalent(annualSpend: adjustedAnnualBurn, retirementTaxRate: p.retirementTaxRate, withdrawalRate: p.withdrawalRate)
+            let oldPortfolio = m.portfolioNeeded(for: .all, retirementTaxRate: p.retirementTaxRate, withdrawalRate: p.withdrawalRate)
+            let groups: [(String, Double, Int, Category?)] = [
+                ("After-tax means", baseMeans, m.monthSpan, nil),
+                ("Ex-tax spending", adjustedPeriodSpend, m.monthSpan, nil),
+                (gap >= 0 ? "Surplus" : "Shortfall", abs(gap), m.monthSpan, nil),
+            ]
+            let details: [String: String] = [
+                "stretch": data.title,
+                "bonus_percent": "\(Int((frac * 100).rounded()))%",
+                "effective_tax_rate": FlowHero.percent(stressed.effectiveTaxRate),
+                "after_tax_means": money(baseMeans),
+                "adjusted_ex_tax_spending": money(adjustedPeriodSpend),
+                "surplus_or_shortfall": money(gap),
+                "savings_rate": FlowHero.percent(rate),
+                "retirement_portfolio_before": money(oldPortfolio),
+                "retirement_portfolio_after": money(newPortfolio),
+                "retirement_portfolio_delta": money(newPortfolio - oldPortfolio),
+            ]
+            return Computed(name: q.name, total: gap, count: m.monthSpan,
+                            groups: groups, transactions: [], isMoney: true, details: details)
+        }
+
+        // Default: comprehensive summary for the stretch.
+        let burnAll = m.annualBurn(for: .all)
+        let burnSteady = m.annualBurn(for: .steady)
+        let burnExTrips = m.annualBurn(for: .exTrips)
+        let portAll = m.portfolioNeeded(for: .all, retirementTaxRate: p.retirementTaxRate, withdrawalRate: p.withdrawalRate)
+        let portSteady = m.portfolioNeeded(for: .steady, retirementTaxRate: p.retirementTaxRate, withdrawalRate: p.withdrawalRate)
+        let coverage = m.investmentCoverageRate(forBurn: burnAll)
+        var groups: [(String, Double, Int, Category?)] = [
+            ("Ex-tax living cost", m.periodSpending, m.monthSpan, nil),
+            ("Steady burn (ex-trips & one-offs)", m.periodSteady, m.monthSpan, nil),
+        ]
+        if m.hasCompProfile {
+            groups.insert(("After-tax cash comp", m.afterTaxCashComp, m.monthSpan, nil), at: 0)
+            groups.append(("Cash comp surplus", m.cashCompGap, m.monthSpan, nil))
+        } else if data.income > 0.5 {
+            groups.insert(("Earned pay", data.income, m.monthSpan, nil), at: 0)
+        }
+        var details: [String: String] = [
+            "stretch": data.title,
+            "ex_tax_annual_burn": money(burnAll),
+            "ex_tax_monthly_burn": money(burnAll / 12),
+            "steady_annual_burn": money(burnSteady),
+            "ex_trips_annual_burn": money(burnExTrips),
+            "one_offs_in_stretch": money(m.periodOneOffs),
+            "retirement_portfolio_all": money(portAll),
+            "retirement_portfolio_steady": money(portSteady),
+            "investment_payouts_after_tax_annual": money(m.annualizedAfterTaxInvestments),
+            "investment_coverage_rate": FlowHero.percent(coverage),
+        ]
+        if m.hasCompProfile {
+            details["after_tax_cash_comp"] = money(m.afterTaxCashComp)
+            details["cash_comp_effective_tax_rate"] = FlowHero.percent(m.cashCompBreakdown.effectiveRate)
+            details["cash_comp_surplus"] = money(m.cashCompGap)
+            details["cash_comp_savings_rate"] = FlowHero.percent(m.cashCompSavingsRate)
+            details["cash_available_to_invest"] = money(m.cashAvailableToInvestTotal)
+            details["actually_invested"] = money(m.measuredInvested)
+        }
+        return Computed(name: q.name, total: m.hasCompProfile ? m.cashCompGap : m.periodSpending, count: m.monthSpan,
+                        groups: groups, transactions: [], isMoney: true, details: details)
     }
 
     /// The same computing, over what was inside the orders.
@@ -225,6 +354,7 @@ enum ChatAnalyst {
 
     @MainActor
     private static func compute(_ q: Query, store: BudgetStore) -> Computed {
+        if q.source == "means" { return computeMeans(q, store: store) }
         if q.source == "items", !store.orderRows.isEmpty { return computeItems(q, store: store) }
         let tripIDs: Set<UUID>? = q.trip.flatMap { name in
             store.stories.first { $0.name.localizedCaseInsensitiveContains(name) || name.localizedCaseInsensitiveContains($0.name) }
@@ -338,6 +468,9 @@ enum ChatAnalyst {
                         "direction": $0.amount < 0 ? "in (refund/credit)" : "out", "category": $0.category.displayName] as [String: Any]
             }
         }
+        if !c.details.isEmpty {
+            out["details"] = c.details
+        }
         return out
     }
 
@@ -372,7 +505,11 @@ enum ChatAnalyst {
 
         // Step 3: the write-up, from these figures only.
         let facts = results.map { describe($0) }
-        let factsText = (try? JSONSerialization.data(withJSONObject: ["figures": facts], options: [.sortedKeys]))
+        var payload: [String: Any] = ["figures": facts]
+        if let meansPayload = meansSummary(store: store) {
+            payload["means_summary"] = meansPayload
+        }
+        let factsText = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         // What the person has written about places and charges: context for the wording, never a source of amounts.
         let notes = store.allNotes(limit: 25)
@@ -443,6 +580,44 @@ enum ChatAnalyst {
         answer.understood = queries.map(\.name).joined(separator: " · ")
         answer.followups = followups
         return (answer, Turn(question: question, plan: String(planReply.prefix(1_500)), answer: headline))
+    }
+
+    /// Compact code-computed Means & Retirement summary (last 12 months) so Ask can answer
+    /// living-within-means, after-tax cash comp, and retirement burn questions without doing math.
+    @MainActor
+    private static func meansSummary(store: BudgetStore) -> [String: Any]? {
+        guard let period = ReportData.periods(for: store).first(where: { $0 == .last12 }) ?? ReportData.periods(for: store).first else { return nil }
+        let data = CashFlowData(store: store, period: period)
+        guard data.monthSpan > 0 else { return nil }
+        let m = store.meansAnalysis(for: data)
+        let p = store.compProfile ?? CompProfile()
+        let money = { (v: Double) in Money.format(v) }
+        var out: [String: Any] = [
+            "stretch": data.title,
+            "ex_tax_annual_living_cost": money(m.annualizedSpending),
+            "ex_tax_monthly_living_cost": money(m.annualizedSpending / 12),
+            "steady_annual_burn_ex_trips_and_one_offs": money(m.annualizedSteady),
+            "one_offs_in_stretch": money(m.periodOneOffs),
+            "retirement_pre_tax_income_needed": money(m.preTaxIncomeNeeded(for: .all, retirementTaxRate: p.retirementTaxRate)),
+            "retirement_portfolio_needed": money(m.portfolioNeeded(for: .all, retirementTaxRate: p.retirementTaxRate, withdrawalRate: p.withdrawalRate)),
+            "retirement_portfolio_steady": money(m.portfolioNeeded(for: .steady, retirementTaxRate: p.retirementTaxRate, withdrawalRate: p.withdrawalRate)),
+            "investment_coverage_rate": FlowHero.percent(m.investmentCoverageRate(forBurn: m.annualizedSpending)),
+            "retirement_tax_rate": FlowHero.percent(p.retirementTaxRate),
+            "withdrawal_rate": String(format: "%.1f%%", p.withdrawalRate * 100),
+        ]
+        if m.hasCompProfile {
+            out["after_tax_cash_comp"] = money(m.afterTaxCashComp)
+            out["after_tax_base"] = money(m.afterTaxBase)
+            out["after_tax_bonus"] = money(m.afterTaxBonus)
+            out["cash_comp_effective_tax_rate"] = FlowHero.percent(m.cashCompBreakdown.effectiveRate)
+            out["cash_comp_surplus"] = money(m.cashCompGap)
+            out["cash_comp_savings_rate"] = FlowHero.percent(m.cashCompSavingsRate)
+            out["estimated_cash_available_to_invest"] = money(m.cashAvailableToInvestTotal)
+            if m.hasEquity {
+                out["after_tax_total_comp_with_equity"] = money(m.afterTaxTotalComp)
+            }
+        }
+        return out
     }
 
     private static let dollarRE = try! NSRegularExpression(

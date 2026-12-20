@@ -268,6 +268,8 @@ extension View {
 struct CloudTroubleBanner: View {
     private var store: BudgetStore { .shared }
     @State private var status = CloudStatus.shared
+    @State private var checking = false
+    @State private var lastCheckNote: String?
 
     var body: some View {
         if let reason = status.stopped, status.hasKey {
@@ -279,14 +281,48 @@ struct CloudTroubleBanner: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let note = lastCheckNote {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(Theme.caution)
+                            .padding(.top, 2)
+                    }
                 }
                 Spacer(minLength: 8)
-                Button("Try Again") { store.cloudBecameAvailable() }
+                Button {
+                    retry()
+                } label: {
+                    if checking {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking…")
+                        }
+                    } else {
+                        Text("Try Again")
+                    }
+                }
+                .disabled(checking)
                 SettingsLink { Text("Settings") }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .background(Theme.caution.opacity(0.09), in: .rect(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    private func retry() {
+        guard !checking else { return }
+        checking = true
+        lastCheckNote = nil
+        Task {
+            let problem = await CloudAI.test()
+            checking = false
+            if let problem {
+                lastCheckNote = "Checked just now: \(problem)"
+            } else {
+                withAnimation(.snappy) { lastCheckNote = nil }
+                store.cloudBecameAvailable()
+            }
         }
     }
 }

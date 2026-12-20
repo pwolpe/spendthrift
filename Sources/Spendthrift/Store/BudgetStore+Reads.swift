@@ -9,16 +9,31 @@ extension BudgetStore {
     /// Only what the page shows is given. `basis` changes whenever the figures do.
     func overviewFacts(_ data: CashFlowData, period: ReportPeriod) -> (basis: String, facts: [String]) {
         let money = { (v: Double) in Money.format(v, cents: false) }
-        let basisMode: IncomeBasis = (overviewIncomeBasis == .payOnly && data.income <= 0.5 && data.fromInvestments > 0.5)
-            ? .withInvestments : overviewIncomeBasis
+        let basisMode = effectiveIncomeBasis(for: data)
         let includeTaxes = payOnlyIncludesTaxes
+        let focusDescription: String = switch basisMode {
+        case .cashComp: "modeled after-tax cash comp (base + bonus after taxes) against ex-tax everyday spending"
+        case .payOnly: "earned pay alone, excluding investment gains, losses and payouts"
+        case .withInvestments: "all income including investment payouts"
+        }
         var facts = ["Stretch: \(data.title)\(data.dateRangeLabel.isEmpty ? "" : " (\(data.dateRangeLabel))").",
-                     "Focus: \(basisMode == .payOnly ? "earned pay alone, excluding investment gains, losses and payouts" : "all income including investment payouts").",
+                     "Focus: \(focusDescription).",
                      "Came in, all told: \(money(data.totalIncome)), of which pay was \(money(data.income)) and investments paid out \(money(data.fromInvestments)).",
                      "Income taxes paid: \(money(data.taxes)). Lived on: \(money(data.spending)). Loan interest: \(money(data.loanInterest)).",
                      data.surplus >= 0 ? "Left to keep or invest after all of that: \(money(data.surplus))." : "Lived on \(money(-data.surplus)) more than came in.",
                      "Money put into investments (not spending, still theirs): \(money(data.built))."]
-        if data.income > 0.5 {
+        if basisMode == .cashComp {
+            let means = meansAnalysis(for: data)
+            let gap = means.cashCompGap
+            let pct = means.afterTaxCashComp > 0.5 ? FlowHero.percent(data.spending / means.afterTaxCashComp) : "0%"
+            facts.append("After-tax cash comp for this stretch: \(money(means.afterTaxCashComp)) (effective tax rate \(FlowHero.percent(means.cashCompBreakdown.effectiveRate))).")
+            facts.append(gap >= 0
+                ? "Against after-tax cash comp: lived on \(pct) of after-tax cash comp, leaving \(money(gap)) (\(FlowHero.percent(means.cashCompSavingsRate)) kept)."
+                : "Against after-tax cash comp: lived on \(money(-gap)) more than after-tax cash comp (\(FlowHero.percent(-gap / max(means.afterTaxCashComp, 1))) over).")
+            if data.storySpending > 0.5 {
+                facts.append("Trips and one-off events accounted for \(money(data.storySpending)) of spending.")
+            }
+        } else if data.income > 0.5 {
             let payUsed = data.spending + (includeTaxes ? data.taxes : 0)
             let gap = data.income - payUsed
             facts.append(gap >= 0 ? "Against pay alone\(includeTaxes && data.taxes > 0.5 ? " (including income taxes)" : ""): lived on \(FlowHero.percent(payUsed / data.income)) of pay, \(money(gap)) of pay left."
@@ -56,7 +71,8 @@ extension BudgetStore {
     /// does not have. Anything that could alter the figures alters one of these counts.
     private var glance: String {
         let apartCount = library.accounts.reduce(0) { $0 + ($1.apart != nil ? 1 : 0) }
-        return "\(library.entries.count)|\(library.merchants.count)|\(library.tidy?.changes.count ?? 0)|\(library.dismissedInsights.count)|\(library.sources?.count ?? 0)|\(apartCount)|\(Int(transactionsAmountSum))|\(revision)"
+        let compHash = library.compProfile?.hashValue ?? 0
+        return "\(library.entries.count)|\(library.merchants.count)|\(library.tidy?.changes.count ?? 0)|\(library.dismissedInsights.count)|\(library.sources?.count ?? 0)|\(apartCount)|\(Int(transactionsAmountSum))|\(revision)|\(compHash)"
     }
 
     /// The sentences shown last time, if the library looks untouched since they were checked against

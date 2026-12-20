@@ -58,7 +58,7 @@ struct GoMenu: Commands {
         CommandMenu("Go") {
             // In the sidebar's order. (The number keys are as they have always been.)
             Button("Overview") { store.selection = .overview }.keyboardShortcut("1")
-            Button("Money In and Out") { store.stepInto(.flow) }.keyboardShortcut("2")
+            Button("Means") { store.selection = .means }.keyboardShortcut("2")
             Button("Find a Payee…") { store.selection = .places }.keyboardShortcut("f")
             if Boot.shared.ready, store.hasCards {
                 Button("Cards") { store.selection = .cards }
@@ -81,6 +81,7 @@ struct GoMenu: Commands {
             Button("Double-Check") { store.selection = .review }.keyboardShortcut("5")
             Button("Setup") { store.selection = .accounts }.keyboardShortcut("6")
             Button("Setup: Categories") { store.selection = .categories }.keyboardShortcut("7")
+            Button("Setup: AI Usage") { store.selection = .aiUsage }
         }
     }
 }

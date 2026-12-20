@@ -9,7 +9,7 @@ import Foundation
 /// first-pass sorting), so a model it recommends can be named here with those left as they are.
 enum Models {
     /// Judges, never writes: "the same business?", need or choice, which category. (Cloud/Decisions.swift)
-    static let decision = "google/gemini-decision-1"
+    static let decision = "google/gemini-decision-2"
 
     /// Writes and reasons: sorting what the decision model is unsure of, Ask, summaries, captions.
     static let writing = "anthropic/claude-sonnet-5.5"

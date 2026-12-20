@@ -234,6 +234,10 @@ struct CheckInSheet: View {
                     if d.id != rows.last?.id { Divider() }
                 }
             }
+            // Once all ready statements are caught up, close the loop with how the latest full month landed.
+            if toFetch.isEmpty, arrived.isEmpty, let month = store.lastFullMonth {
+                monthLandedSummary(month)
+            }
             HStack {
                 if toFetch.count > 1, unlinked < toFetch.count {
                     Button("Open All Banks") { for d in toFetch { store.openStatementsLink(d.accountID) } }
@@ -255,5 +259,57 @@ struct CheckInSheet: View {
             later = []
             store.refreshDownloads()
         }
+    }
+
+    @ViewBuilder
+    private func monthLandedSummary(_ month: Month) -> some View {
+        let cf = CashFlowData(store: store, month: month)
+        let means = store.meansAnalysis(for: cf)
+        let why = store.changes(in: month)
+        let hasComp = means.hasCompProfile && means.afterTaxCashComp > 0.5
+        let benchmark = hasComp ? means.afterTaxCashComp : cf.income
+        let gap = benchmark - cf.spending
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("HOW \(month.name.uppercased()) LANDED")
+                    .font(Theme.mono(9.5, .bold)).tracking(1.1).foregroundStyle(.secondary)
+                Spacer()
+                Text(Money.format(cf.spending, cents: false))
+                    .font(.headline.weight(.bold)).monospacedDigit()
+            }
+            if let why {
+                Text(why.headline)
+                    .font(.callout.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if benchmark > 0.5 {
+                let label = hasComp ? "monthly after-tax cash comp" : "earned pay"
+                Text(gap >= 0
+                     ? "+\(Money.format(gap, cents: false)) under \(label) (\(FlowHero.percent(gap / benchmark)) kept)."
+                     : "\(Money.format(-gap, cents: false)) over \(label) for the month.")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(gap >= 0 ? Theme.good : Theme.caution)
+            }
+            HStack(spacing: 10) {
+                Button("Open Means") {
+                    store.showsCheckIn = false
+                    store.go(to: .means)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("Open \(month.name) Overview") {
+                    store.showsCheckIn = false
+                    store.overviewShowsYear = false
+                    store.overviewMonth = month
+                    store.go(to: .overview)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.top, 2)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.good.opacity(0.07), in: .rect(cornerRadius: 10, style: .continuous))
     }
 }

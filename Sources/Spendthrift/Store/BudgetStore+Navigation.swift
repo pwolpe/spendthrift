@@ -88,6 +88,15 @@ extension BudgetStore {
         }
     }
 
+    /// Steps into a detail page (Spending, Investing, Income) from the Means tab, carrying over Means's active stretch and owner.
+    func openFromMeans(_ detail: OverviewDetail) {
+        overviewShowsYear = meansShowsYear
+        overviewPeriod = meansPeriod
+        overviewMonth = meansMonth
+        overviewOwner = meansOwner
+        stepInto(detail)
+    }
+
     /// One simple page listing the charges that match.
     func showCharges(_ filter: TransactionFilter) {
         navigate { route.append(.charges(filter)) }
@@ -206,13 +215,14 @@ extension BudgetStore {
             case .flow: return "all their money in and out (income, spending, taxes, investing)"
             case nil: return "the Overview: what came in and what it did, with spending, income and investing"
             }
+        case .means: return "the Means page: their ex-tax living cost, retirement burn lens, after-tax compensation layers, and cash available to invest"
         case .stories: return "the Trips & Events page"
         case .places: return "the list of payees"
         case .cards: return "their credit cards: what each charges in fees, the statement credits each has paid back, and what each carries"
         case .transactions: return "the list of all transactions"
         case .statements: return "their statements"
         case .apart: return "the page of accounts kept apart from their own money"
-        case .review, .categories, .accounts: return nil
+        case .review, .categories, .accounts, .aiUsage: return nil
         }
     }
 }
@@ -234,6 +244,7 @@ extension SidebarItem {
     var title: String {
         switch self {
         case .overview: "Overview"
+        case .means: "Means"
         case .stories: "Trips & Events"
         case .places: "Payees"
         case .cards: "Cards"
@@ -242,7 +253,7 @@ extension SidebarItem {
         case .transactions: "Transactions"
         case .statements: "Statements"
         case .review: "Double-Check"
-        case .categories, .accounts: "Setup"
+        case .categories, .accounts, .aiUsage: "Setup"
         }
     }
 }

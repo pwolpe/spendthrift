@@ -101,6 +101,8 @@ struct Library: Codable {
     var sources: [SourceFile]?
     /// Monthly amounts the person set for a category (its rawValue) in place of the one worked out. Missing: all automatic.
     var budgetOverrides: [String: Double]?
+    /// Optional compensation, tax jurisdiction, and retirement-lens profile for after-tax Means framing.
+    var compProfile: CompProfile?
 
     init() {}
 
@@ -139,6 +141,7 @@ struct Library: Codable {
         discoveriesByYear = try? c.decodeIfPresent([String: YearFindings].self, forKey: .discoveriesByYear)
         adopted = try? c.decodeIfPresent(Set<String>.self, forKey: .adopted)
         budgetOverrides = try? c.decodeIfPresent([String: Double].self, forKey: .budgetOverrides)
+        compProfile = try? c.decodeIfPresent(CompProfile.self, forKey: .compProfile)
         // Two accounts with one id (a hand-merged or damaged file) would make every lookup by id trap.
         var seen: Set<UUID> = []
         accounts = accounts.filter { seen.insert($0.id).inserted }

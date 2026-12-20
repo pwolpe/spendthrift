@@ -1310,7 +1310,166 @@ enum SelfTest {
         check("library: two accounts with one id become one", lib?.accounts.filter { $0.id.uuidString == a }.count == 1 && lib?.accounts.count == 2)
         let doubled = lib.map { Dictionary($0.accounts.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }) }
         check("library: looking accounts up by id cannot fail", doubled?.count == lib?.accounts.count)
-        check("library: a new stored field must be added to the decoder (25 today)", Mirror(reflecting: Library()).children.count == 25)
+        check("library: a new stored field must be added to the decoder (26 today)", Mirror(reflecting: Library()).children.count == 26)
+
+        // CompProfile & TaxEngine deterministic checks.
+        var compLib = Library()
+        compLib.compProfile = CompProfile(
+            filingStatus: .marriedJoint,
+            jurisdiction: .nyc,
+            current: CompYear(baseSalary: 100_000, cashBonus: 15_000, rsuVests: 25_000, rsuIsNetSettled: true, rsuDividends: 2_000, preTaxDeductions: 10_000),
+            byYear: ["2025": CompYear(baseSalary: 95_000, cashBonus: 10_000)],
+            investmentTaxRate: 0.30,
+            retirementTaxRate: 0.25,
+            withdrawalRate: 0.04
+        )
+        let compRoundTrip = (try? JSONEncoder().encode(compLib)).flatMap { try? JSONDecoder().decode(Library.self, from: $0) }
+        check("comp profile: persists cleanly through Library encode/decode",
+              compRoundTrip?.compProfile == compLib.compProfile
+              && compRoundTrip?.compProfile?.comp(forYear: 2025).comp.cashBonus == 10_000
+              && compRoundTrip?.compProfile?.comp(forYear: 2026).comp.cashBonus == 15_000)
+
+        let nycHigh = TaxEngine.estimate(gross: 500_000, status: .marriedJoint, jurisdiction: .nyc, taxYear: 2026)
+        let nycBase = TaxEngine.estimate(gross: 150_000, status: .marriedJoint, jurisdiction: .nyc, taxYear: 2026)
+        let fedHigh = TaxEngine.estimate(gross: 500_000, status: .marriedJoint, jurisdiction: .noStateTax, taxYear: 2026)
+        let caHigh = TaxEngine.estimate(gross: 500_000, status: .single, jurisdiction: .california, taxYear: 2026)
+        let customHigh = TaxEngine.estimate(gross: 500_000, status: .marriedJoint, jurisdiction: .nyc, effectiveRateOverride: 0.40, taxYear: 2026)
+        let itemizedHigh = TaxEngine.estimate(gross: 500_000, status: .marriedJoint, jurisdiction: .nyc, itemizedDeductions: 60_000, taxYear: 2026)
+        let dualHigh = TaxEngine.estimate(gross: 500_000, status: .marriedJoint, jurisdiction: .nyc, dualEarner: true, taxYear: 2026)
+        let invertedGross = TaxEngine.grossForAfterTax(nycBase.afterTax, status: .marriedJoint, jurisdiction: .nyc, taxYear: 2026)
+        check("tax engine: NYC MFJ, itemized deductions, dual-earner FICA, and gross inversion tie out",
+              nycHigh.federal > 100_000 && nycHigh.fica > 18_000 && nycHigh.state > 30_000 && nycHigh.local > 17_000
+              && nycHigh.effectiveRate > 0.33 && nycHigh.effectiveRate < 0.43
+              && nycHigh.afterTax > nycBase.afterTax
+              && nycHigh.totalTax > fedHigh.totalTax
+              && caHigh.state > nycHigh.state
+              && itemizedHigh.federal < nycHigh.federal
+              && dualHigh.fica > nycHigh.fica + 10_000
+              && abs(invertedGross - 150_000) <= 1_000
+              && abs(customHigh.totalTax - 200_000) < 0.01 && abs(customHigh.afterTax - 300_000) < 0.01)
+
+        // PayrollDetector: separates regular biweekly paychecks from a lump-sum bonus deposit.
+        let payAcct = UUID()
+        var synthPay: [Transaction] = []
+        for i in 1...12 {
+            let m = Month(year: 2026, month: i)
+            synthPay.append(Transaction(id: UUID(), date: m.firstDay, month: m, description: "ACME PAYROLL",
+                                        amount: -5_000, merchant: "Acme Corp", merchantKey: "acme",
+                                        category: .income, account: "Checking", accountID: payAcct,
+                                        source: .known, needsCheck: false, isOverride: false))
+        }
+        let dec = Month(year: 2026, month: 12)
+        synthPay.append(Transaction(id: UUID(), date: dec.firstDay, month: dec, description: "ACME BONUS",
+                                    amount: -20_000, merchant: "Acme Corp", merchantKey: "acme",
+                                    category: .income, account: "Checking", accountID: payAcct,
+                                    source: .known, needsCheck: false, isOverride: false))
+        let detectedPay = PayrollDetector.detect(in: synthPay, status: .single, jurisdiction: .noStateTax)
+        check("payroll detector: separates regular paychecks from annual lump-sum bonus",
+              detectedPay?.regularCount == 12 && detectedPay?.lumpSumCount == 1
+              && abs((detectedPay?.annualNetBase ?? 0) - 60_000) < 0.01
+              && abs((detectedPay?.annualNetBonus ?? 0) - 20_000) < 0.01
+              && (detectedPay?.estimatedGrossBase ?? 0) > 60_000
+              && (detectedPay?.estimatedGrossBonus ?? 0) > 20_000)
+
+        // PayDocReader: local Form W-2 and year-end paystub parsing.
+        let sampleW2 = """
+        Form W-2 Wage and Tax Statement 2025
+        1 Wages, tips, other compensation
+        142,500.00
+        2 Federal income tax withheld
+        26,400.00
+        4 Social security tax withheld
+        10,453.20
+        6 Medicare tax withheld
+        2,392.50
+        12a D 22,500.00
+        15 State NY
+        17 State income tax
+        8,600.00
+        19 Local income tax
+        5,200.00
+        """
+        let parsedW2 = PayDocReader.parse(text: sampleW2)
+        check("pay doc reader: parses Form W-2 wages, pre-tax 401k, taxes, year, and NYC jurisdiction",
+              parsedW2?.kind == .w2 && parsedW2?.taxYear == 2025
+              && abs((parsedW2?.baseSalary ?? 0) - 165_000) < 1
+              && abs((parsedW2?.preTaxDeductions ?? 0) - 22_500) < 1
+              && abs((parsedW2?.federalTax ?? 0) - 26_400) < 1
+              && parsedW2?.jurisdiction == .nyc)
+
+        let sampleStub = """
+        Earnings Statement Period Ending 12/31/2026
+        Regular Salary       5,000.00   120,000.00
+        Annual Bonus        25,000.00    25,000.00
+        RSU Vest                 0.00    30,000.00
+        401(k) Pre-Tax         950.00    23,500.00
+        Federal Income Tax   8,100.00    34,000.00
+        CA State Tax         2,200.00    12,500.00
+        """
+        let parsedStub = PayDocReader.parse(text: sampleStub)
+        check("pay doc reader: parses year-end paystub YTD base, bonus, RSUs, 401k, and CA jurisdiction",
+              parsedStub?.kind == .paystub && parsedStub?.taxYear == 2026
+              && abs((parsedStub?.baseSalary ?? 0) - 120_000) < 1
+              && abs((parsedStub?.cashBonus ?? 0) - 25_000) < 1
+              && abs((parsedStub?.rsuVests ?? 0) - 30_000) < 1
+              && abs((parsedStub?.preTaxDeductions ?? 0) - 23_500) < 1
+              && parsedStub?.jurisdiction == .california)
+
+        // ChargeDetective: equal-and-opposite transfers, same-account refunds, echoes, and trip context.
+        let detAcctA = UUID(), detAcctB = UUID()
+        let d1 = DateParsing.parse("2026-10-12", format: "yyyy-MM-dd")!
+        let d2 = DateParsing.parse("2026-10-14", format: "yyyy-MM-dd")!
+        let d3 = DateParsing.parse("2026-10-18", format: "yyyy-MM-dd")!
+        let mOct = Month(year: 2026, month: 10)
+        let txCard = Transaction(id: UUID(), date: d2, month: mOct, description: "CRYPTO PLATFORM", amount: 107.37,
+                                 merchant: "Crypto Platform", merchantKey: "crypto", category: .unsorted,
+                                 account: "Card A", accountID: detAcctA, source: .ai, needsCheck: true, isOverride: false)
+        let txBank = Transaction(id: UUID(), date: d1, month: mOct, description: "TRANSFER CREDIT", amount: -107.37,
+                                 merchant: "Bank Transfer", merchantKey: "banktx", category: .unsorted,
+                                 account: "Checking B", accountID: detAcctB, source: .ai, needsCheck: true, isOverride: false)
+        let txOrig = Transaction(id: UUID(), date: d1, month: mOct, description: "AIRLINE TICKET", amount: 420.00,
+                                 merchant: "Delta Air", merchantKey: "delta", category: .travel,
+                                 account: "Card A", accountID: detAcctA, source: .known, needsCheck: false, isOverride: false)
+        let txRef = Transaction(id: UUID(), date: d3, month: mOct, description: "CREDIT ADJUSTMENT", amount: -420.00,
+                                merchant: "Credit Adjustment", merchantKey: "credadj", category: .unsorted,
+                                account: "Card A", accountID: detAcctA, source: .ai, needsCheck: true, isOverride: false)
+        let synthStory = Story(kind: .trip, name: "Autumn Trip", place: "Boston", start: "2026-10-10", end: "2026-10-16", summary: "Weekend away", entryIDs: [txOrig.id])
+        let pool = [txCard, txBank, txOrig, txRef]
+        let cardClues = ChargeDetective.clues(for: txCard, in: pool, stories: [synthStory])
+        let refClues = ChargeDetective.clues(for: txRef, in: pool, stories: [synthStory])
+        check("charge detective: finds equal-and-opposite transfer pair, same-account refund, and trip context",
+              cardClues.first?.kind == .transferPair
+              && cardClues.first?.matchedTransaction?.id == txBank.id
+              && cardClues.first?.suggestedCategory == .transfer
+              && cardClues.contains(where: { $0.kind == .tripContext })
+              && refClues.first?.kind == .refundPair
+              && refClues.first?.matchedTransaction?.id == txOrig.id
+              && refClues.first?.suggestedCategory == .travel)
+
+        // CloudSpend: plain-English activity grouping, model unit economics, and daily/monthly series.
+        let nowDay = DateParsing.iso.string(from: .now)
+        let synthSpend: [String: [String: CloudSpend.Tally]] = [
+            nowDay: [
+                "Reading statements\tmaker/reader-pro": CloudSpend.Tally(requests: 2, input: 100_000, output: 10_000, cost: 0.40),
+                "Daily picture: drawing\tmaker/img-v1": CloudSpend.Tally(requests: 1, input: 1_000, output: 500, cost: 0.08),
+                "Researching a charge\tmaker/reader-pro": CloudSpend.Tally(requests: 3, input: 20_000, output: 5_000, cost: 0.12),
+            ]
+        ]
+        let spGroups = CloudSpend.groups(in: synthSpend, spanDays: 30)
+        let spModels = CloudSpend.models(in: synthSpend, spanDays: 30)
+        let spSeries30 = CloudSpend.series(in: synthSpend, span: .month)
+        let spSeriesYear = CloudSpend.series(in: synthSpend, span: .year)
+        check("cloud spend: groups plain-English buckets, model unit economics, and daily/monthly series",
+              spGroups.first?.group == .reading
+              && abs((spGroups.first?.tally.cost ?? 0) - 0.40) < 0.001
+              && spGroups.contains(where: { $0.group == .pictures })
+              && spGroups.contains(where: { $0.group == .sorting })
+              && spModels.first?.model == "maker/reader-pro"
+              && spModels.first?.tally.requests == 5
+              && abs((spModels.first?.tally.cost ?? 0) - 0.52) < 0.001
+              && spSeries30.count == 30
+              && spSeriesYear.count == 12
+              && abs((spSeries30.last?.cost ?? 0) - 0.60) < 0.001)
 
         // Saving says whether it worked.
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SpendthriftTest-\(UUID().uuidString)", isDirectory: true)
@@ -1885,6 +2044,80 @@ enum SelfTest {
             store.setAccountOwner(a1.id, owner: prev1)
         }
 
+        // CompProfile progressive disclosure, MeansAnalysis layers, and Retirement burn math.
+        if let period = ReportData.periods(for: store).first {
+            let cf = CashFlowData(store: store, period: period)
+            let prevProfile = store.compProfile
+            let prevBasis = store.overviewIncomeBasis
+            store.saveCompProfile(nil)
+            let regularBases = store.availableIncomeBases(for: cf)
+            check("means: regular earner sees no Cash Comp clutter until profile is set", !regularBases.contains(.cashComp) && store.effectiveIncomeBasis(for: cf) != .cashComp)
+
+            let testProfile = CompProfile(
+                filingStatus: .marriedJoint,
+                jurisdiction: .nyc,
+                current: CompYear(baseSalary: 100_000, cashBonus: 15_000, rsuVests: 25_000, rsuIsNetSettled: true, rsuDividends: 2_000),
+                investmentTaxRate: 0.30,
+                retirementTaxRate: 0.25,
+                withdrawalRate: 0.04
+            )
+            store.saveCompProfile(testProfile)
+            let means = store.meansAnalysis(for: cf)
+            let preTaxAll = means.preTaxIncomeNeeded(for: .all, retirementTaxRate: 0.25)
+            let portAll = means.portfolioNeeded(for: .all, retirementTaxRate: 0.25, withdrawalRate: 0.04)
+            let basesNow = store.availableIncomeBases(for: cf)
+            let cashVerdict = FlowHero.verdict(for: cf, basis: .cashComp, profile: testProfile)
+            let stress50 = means.stressTest(bonusFraction: 0.5)
+            let stress0 = means.stressTest(bonusFraction: 0.0)
+            let multi = MultiYearMeans.build(store: store)
+            check("means: layered after-tax cash comp, bonus stress test, equity, and retirement lens tie out",
+                  basesNow.contains(.cashComp)
+                  && store.effectiveIncomeBasis(for: cf) == .cashComp
+                  && abs((means.afterTaxBase + means.afterTaxBonus) - means.afterTaxCashComp) < 0.01
+                  && abs((means.afterTaxCashComp + means.afterTaxRSUVests + means.afterTaxRSUDividends) - means.afterTaxTotalComp) < 0.01
+                  && stress50.afterTaxCashComp < means.afterTaxCashComp
+                  && abs(stress0.afterTaxCashComp - means.afterTaxBase) < 0.01
+                  && !multi.rows.isEmpty
+                  && abs(preTaxAll - (means.annualizedSpending / 0.75)) < 0.01
+                  && abs(portAll - (preTaxAll / 0.04)) < 0.01
+                  && (means.cashCompGap >= 0 ? (cashVerdict == .within || cashVerdict == .even) : (cashVerdict == .over || cashVerdict == .even)))
+
+            store.saveCompProfile(prevProfile)
+            store.overviewIncomeBasis = prevBasis
+
+            // Overview and Means keep independent time scopes (browsing one month on Overview never pulls Means off TTM/Year).
+            let prevOverviewYear = store.overviewShowsYear
+            let prevMeansYear = store.meansShowsYear
+            store.meansShowsYear = true
+            store.overviewShowsYear = false
+            check("means: time scope stays independent from Overview", store.meansShowsYear && !store.overviewShowsYear)
+
+            // One-off expense tagging reduces Steady Burn without changing total spending, and supports undo.
+            if let big = store.transactions.first(where: { $0.countsAsSpending && $0.amount > 10 && !store.stories.flatMap(\.entryIDs).contains($0.id) }) {
+                let cfBefore = CashFlowData(store: store, month: big.month)
+                store.setOneOff(big.id, to: true)
+                let cfAfter = CashFlowData(store: store, month: big.month)
+                let reduced = abs(cfAfter.spending - cfBefore.spending) < 0.01
+                    && abs((cfBefore.steadySpending - cfAfter.steadySpending) - big.amount) < 0.01
+                    && abs(cfAfter.oneOffSpending - (cfBefore.oneOffSpending + big.amount)) < 0.01
+                store.performToastUndo()
+                let cfRestored = CashFlowData(store: store, month: big.month)
+                check("one-off tagging: excludes charge from Steady Burn without hiding from total spending, and undoes cleanly",
+                      reduced && abs(cfRestored.steadySpending - cfBefore.steadySpending) < 0.01)
+            }
+
+            // openFromMeans carries Means period into Overview detail page cleanly.
+            store.meansShowsYear = true
+            store.meansPeriod = period
+            store.openFromMeans(.investing)
+            let carried = store.selection == .overview && store.overviewDetail == .investing && store.overviewShowsYear && store.overviewPeriod == period
+            store.back()
+            check("means: openFromMeans carries active period to detail page and Back returns cleanly", carried)
+
+            store.overviewShowsYear = prevOverviewYear
+            store.meansShowsYear = prevMeansYear
+        }
+
         let before = store.transactions.count, accountsBefore = store.accounts.count
         store.importFiles(files)
         try? await Task.sleep(for: .seconds(3))
@@ -1942,6 +2175,15 @@ enum SelfTest {
         let kept = shape(store.library), back = shape(reloaded)
         let lost = kept.filter { back[$0.key] != $0.value }.keys.sorted()
         check("every part of the library survives saving and loading" + (lost.isEmpty ? "" : " (lost: \(lost.joined(separator: ", ")))"), !kept.isEmpty && lost.isEmpty)
+        // OpenRouter returns HTTP 403 when a per-key spend limit is exceeded; classify that as outOfCredit, not badKey.
+        let limit403 = CloudAI.classifyError(status: 403, data: Data(#"{"error":{"message":"Key limit exceeded. Manage it using https://openrouter.ai/settings/keys"}}"#.utf8))
+        let auth403 = CloudAI.classifyError(status: 403, data: Data(#"{"error":{"message":"Invalid API key"}}"#.utf8))
+        let credit402 = CloudAI.classifyError(status: 402, data: Data())
+        if case .outOfCredit = limit403, case .badKey = auth403, case .outOfCredit = credit402 {
+            check("cloud error classification distinguishes 403 key-limit from invalid key", true)
+        } else {
+            check("cloud error classification distinguishes 403 key-limit from invalid key", false)
+        }
         print("SELFTEST SUMMARY \(passed) passed, \(failed) failed")
     }
 }

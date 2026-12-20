@@ -48,6 +48,59 @@ final class BudgetStore {
         return out
     }
 
+    var compProfile: CompProfile? { library.compProfile }
+    var hasCompProfile: Bool { library.compProfile?.isConfigured == true }
+
+    /// Saves or clears the optional Comp & Tax Profile without rebuilding transactions.
+    func saveCompProfile(_ profile: CompProfile?) {
+        let wasConfigured = hasCompProfile
+        library.compProfile = profile
+        if let profile, profile.isConfigured, profile.useForOverview, !wasConfigured {
+            overviewIncomeBasis = .cashComp
+        } else if (profile?.isConfigured != true), overviewIncomeBasis == .cashComp {
+            overviewIncomeBasis = .payOnly
+        }
+        savedOnly()
+    }
+
+    /// Updates just the retirement/investment lens parameters on the profile (creating a minimal profile if needed).
+    func updateMeansAssumptions(retirementTaxRate: Double? = nil, withdrawalRate: Double? = nil, investmentTaxRate: Double? = nil) {
+        var profile = library.compProfile ?? CompProfile()
+        if let r = retirementTaxRate { profile.retirementTaxRate = min(max(r, 0), 0.70) }
+        if let w = withdrawalRate { profile.withdrawalRate = min(max(w, 0.01), 0.12) }
+        if let i = investmentTaxRate { profile.investmentTaxRate = min(max(i, 0), 0.65) }
+        library.compProfile = profile
+        savedOnly()
+    }
+
+    /// Computes layered after-tax means and retirement burn figures for a `CashFlowData` stretch.
+    func meansAnalysis(for data: CashFlowData) -> MeansAnalysis {
+        MeansAnalysis.build(data: data, profile: library.compProfile)
+    }
+
+    /// Effective verdict basis for `Overview` / `FlowHero`, falling back cleanly when no Comp Profile is set.
+    func effectiveIncomeBasis(for data: CashFlowData) -> IncomeBasis {
+        if overviewIncomeBasis == .cashComp {
+            if hasCompProfile { return .cashComp }
+            return (data.income <= 0.5 && data.fromInvestments > 0.5) ? .withInvestments : .payOnly
+        }
+        if overviewIncomeBasis == .payOnly, data.income <= 0.5, data.fromInvestments > 0.5 {
+            return .withInvestments
+        }
+        return overviewIncomeBasis
+    }
+
+    /// Choices shown in `FlowHero`'s basis switcher: regular earners only see Pay Only / + Investments.
+    func availableIncomeBases(for data: CashFlowData) -> [IncomeBasis] {
+        var list: [IncomeBasis] = []
+        if hasCompProfile { list.append(.cashComp) }
+        if data.income > 0.5 || !hasCompProfile { list.append(.payOnly) }
+        if data.fromInvestments > 0.5 || data.loanInterest > 0.5 || overviewIncomeBasis == .withInvestments {
+            list.append(.withInvestments)
+        }
+        return list
+    }
+
     /// The transactions with these ids, oldest first.
     func transactions(withIDs ids: some Sequence<UUID>) -> [Transaction] {
         Set(ids).compactMap { indexByID[$0] }.sorted().map { transactions[$0] }
@@ -74,6 +127,12 @@ final class BudgetStore {
     var overviewPeriod: ReportPeriod?
     /// Optional exact household owner filter on the Overview, Cards, and Statements pages (nil = Everyone).
     var overviewOwner: String?
+    /// Independent time & owner scope for the dedicated Means tab (defaults to Last 12 Months so
+    /// inspecting a single month on Overview never switches Means away from an annual view).
+    var meansShowsYear = true
+    var meansMonth: Month?
+    var meansPeriod: ReportPeriod?
+    var meansOwner: String?
     var cardsOwner: String?
     var statementsOwner: String?
     /// Which of the Overview's cards has been stepped into, if any. Nil is the summary itself.
@@ -129,8 +188,10 @@ final class BudgetStore {
     var transactionFilter = TransactionFilter()
     /// What is typed in the box on the Transactions page (kept while a payee opened from it is on screen).
     var transactionSearch = ""
-    /// Which income counts toward the Overview verdict: earned pay alone, or pay plus investment payouts.
+    /// Which income counts toward the Overview verdict: modeled after-tax cash comp (when configured),
+    /// measured bank pay alone, or pay plus investment payouts.
     enum IncomeBasis: String, CaseIterable, Identifiable {
+        case cashComp = "Cash Comp"
         case payOnly = "Pay Only"
         case withInvestments = "+ Investments"
         var id: String { rawValue }
@@ -156,6 +217,10 @@ final class BudgetStore {
     var needsKey = false
     /// Non-nil while the "New Category" sheet is up.
     var categoryEditor: CategoryEditorRequest?
+    /// True while the Comp & Tax Profile sheet is open.
+    var showsCompProfile = false
+    /// Selected spending lens on the Means retirement burn card.
+    var meansBurnLens: MeansAnalysis.BurnLens = .all
     var toast: Toast?
     var isSuggesting = false
     var isImporting = false
@@ -228,6 +293,10 @@ final class BudgetStore {
     var readingYears: Set<Int> = []
     /// Places being worked out from what the person said about them.
     var explaining: Set<String> = []
+    /// Places or charges currently being researched inline by `Investigator`.
+    var investigating: Set<String> = []
+    /// Cached inline AI research findings for this session (keyed by merchantKey or charge UUID string).
+    var investigations: [String: Investigator.Finding] = [:]
 
     private init() {
         Launch.mark("store begins")
@@ -435,6 +504,7 @@ final class BudgetStore {
                 source: e.override != nil ? .user : (info?.source ?? .ai),
                 needsCheck: e.override == nil && unchecked, isOverride: e.override != nil)
             if let note = e.note, !note.isEmpty { txn.note = note }
+            if e.oneOff == true { txn.isOneOff = true }
             if apartAccounts.contains(e.accountID) {
                 apartList.append(txn)
             } else {

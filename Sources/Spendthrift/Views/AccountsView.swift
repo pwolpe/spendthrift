@@ -20,9 +20,6 @@ struct AccountsView: View {
                         .controlSize(.large)
                 }
                 DownloadsBanner()
-                CoverageCard()
-                if !store.cardCoverage.isEmpty { CardCoverageCard(coverage: store.cardCoverage) }
-                SpendCard()
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 16)], spacing: 16) {
                     ForEach(store.accounts) { AccountCard(account: $0) }
                 }
@@ -160,17 +157,21 @@ private struct AccountCard: View {
 /// that isn't there doesn't look wrong; the totals are simply too small.
 struct CoverageCard: View {
     private var store: BudgetStore { .shared }
+    /// Optional household owner filter (from Statements).
+    var owner: String? = nil
 
     private struct Row: Identifiable {
         let id: String
+        let accountID: UUID?
         let name: String
         let have: Set<Month>
         let earliest: Month?
         let missing: Set<Month>
         var neverAdded = false
 
-        init(id: String, name: String, have: Set<Month>, missing: Set<Month>, neverAdded: Bool = false) {
+        init(id: String, accountID: UUID? = nil, name: String, have: Set<Month>, missing: Set<Month>, neverAdded: Bool = false) {
             self.id = id
+            self.accountID = accountID
             self.name = name
             self.have = have
             self.earliest = have.min()
@@ -180,7 +181,7 @@ struct CoverageCard: View {
     }
 
     private var rows: [Row] {
-        var rows = store.accounts.map { account -> Row in
+        var rows = store.accounts.filter { store.matchesOwner($0.id, owner) }.map { account -> Row in
             let have = store.summary(of: account).months.union((account.statementMonths ?? []).compactMap { Month(key: $0) })
             var missing = Set(store.missingStatements.first { $0.accountID == account.id }?.months ?? [])
             // A stretch the tie-out proves a statement is missing for (a payment was made for it).
@@ -191,11 +192,13 @@ struct CoverageCard: View {
                     while m <= Month(date: to) { if !have.contains(m) { missing.insert(m) }; m = m.adding(1) }
                 }
             }
-            return Row(id: account.id.uuidString, name: account.name, have: have, missing: missing)
+            return Row(id: account.id.uuidString, accountID: account.id, name: account.name, have: have, missing: missing)
         }
         // A card that is paid from a bank account here, but whose own statements were never added.
-        for card in store.cardCoverage where card.accounts.isEmpty && card.uncoveredPayments > 0 {
-            rows.append(Row(id: "card:" + card.issuer, name: "\(card.issuer) card", have: [], missing: [], neverAdded: true))
+        if owner == nil {
+            for card in store.cardCoverage where card.accounts.isEmpty && card.uncoveredPayments > 0 {
+                rows.append(Row(id: "card:" + card.issuer, name: "\(card.issuer) card", have: [], missing: [], neverAdded: true))
+            }
         }
         return rows
     }
@@ -284,13 +287,32 @@ struct CoverageCard: View {
                         Divider()
                         HStack(alignment: .top, spacing: 16) {
                         SpotArt(name: "missing", height: 96)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("To download").font(.callout.weight(.semibold))
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("To download").font(.callout.weight(.semibold))
+                                Spacer()
+                                Button("Add Files…") { store.presentOpenPanel() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
                             ForEach(rows.filter { !$0.missing.filter { $0 >= start }.isEmpty }) { row in
-                                Label("\(row.name): \(Self.stretches(row.missing.filter { $0 >= start }))", systemImage: "arrow.down.doc")
-                                    .font(.callout)
-                                    .foregroundStyle(Theme.caution)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Label("\(row.name): \(Self.stretches(row.missing.filter { $0 >= start }))", systemImage: "arrow.down.doc")
+                                        .font(.callout)
+                                        .foregroundStyle(Theme.caution)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 8)
+                                    if let acctID = row.accountID, store.statementsLink(acctID) != nil {
+                                        Button {
+                                            store.openStatementsLink(acctID)
+                                        } label: {
+                                            Label("Go to Bank", systemImage: "arrow.up.forward.app")
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .fixedSize()
+                                    }
+                                }
                             }
                             ForEach(never) { row in
                                 Label("\(row.name): you pay it from your bank account, but none of its statements are here, so what was bought on it is unknown.",

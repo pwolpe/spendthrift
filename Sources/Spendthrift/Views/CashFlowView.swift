@@ -43,6 +43,10 @@ struct CashFlowData {
     let storySpending: Double
     /// Part of `spending`: optional spending outside detected trips and events (so Needs + Choices + Trips = Spending).
     let optionalNonStorySpending: Double
+    /// Part of `spending`: charges marked by the person as one-off expenses.
+    let oneOffSpending: Double
+    /// Part of `spending`: one-off charges that are not already part of a trip or event.
+    let oneOffNonStorySpending: Double
     /// Part of `spending`: payments to cards whose statements aren't added.
     let uncoveredCards: Double
     let taxes: Double
@@ -59,6 +63,8 @@ struct CashFlowData {
 
     /// Baseline everyday needs: everything lived on that wasn't discretionary choices or trips/events.
     var neededSpending: Double { max(0, spending - storySpending - optionalNonStorySpending) }
+    /// Steady lifestyle spending: excludes both detected trips/events and charges marked as one-offs.
+    var steadySpending: Double { max(0, spending - storySpending - oneOffNonStorySpending) }
     var monthSpan: Int { max(1, months.count) }
     /// Exact span label for multi-month windows (e.g. "Dec 2025 – Nov 2026"), empty for single months.
     var dateRangeLabel: String {
@@ -199,7 +205,7 @@ struct CashFlowData {
         let monthSet = Set(months)
         let storyIDs = Set(store.stories.flatMap(\.entryIDs))
 
-        var optional = 0.0, storySpend = 0.0, optionalNonStory = 0.0
+        var optional = 0.0, storySpend = 0.0, optionalNonStory = 0.0, oneOff = 0.0, oneOffNonStory = 0.0
         var interest = 0.0
         var income = 0.0, spending = 0.0, uncovered = 0.0, taxes = 0.0, invIn = 0.0, invOut = 0.0, hidden = 0.0, unsortedIn = 0.0
         var perMonth: [Month: [Double]] = [:]
@@ -225,6 +231,10 @@ struct CashFlowData {
                     if isOpt { optional += t.amount }
                     if inStory { storySpend += t.amount }
                     else if isOpt { optionalNonStory += t.amount }
+                    if t.isOneOff {
+                        oneOff += t.amount
+                        if !inStory { oneOffNonStory += t.amount }
+                    }
                     if t.category == .uncoveredCards { uncovered += t.amount }
                 }
             }
@@ -233,6 +243,8 @@ struct CashFlowData {
         optionalSpending = max(0, optional)
         storySpending = max(0, storySpend)
         optionalNonStorySpending = max(0, optionalNonStory)
+        oneOffSpending = max(0, oneOff)
+        oneOffNonStorySpending = max(0, oneOffNonStory)
         loanInterest = interest
         self.income = income; self.spending = spending; uncoveredCards = uncovered; self.taxes = taxes
         investmentIn = invIn; investmentOut = invOut; transfersHidden = hidden; self.unsortedIn = unsortedIn
@@ -445,7 +457,7 @@ private struct PurposeCard: View {
 
 // MARK: - The statement
 
-private struct StatementCard: View {
+struct StatementCard: View {
     let data: CashFlowData
     let open: ((Category) -> Void)?
     /// "Everyday spending" is not one category: it opens the Spending page.
@@ -544,10 +556,14 @@ private struct StatementCard: View {
 
 // MARK: - Month by month & Rolling TTM
 
-private struct MonthlyFlowCard: View {
+struct MonthlyFlowCard: View {
     private var store: BudgetStore { .shared }
     let data: CashFlowData
     let interactive: Bool
+    /// Optional annual after-tax cash comp benchmark overlaid on the TTM trend chart.
+    var cashCompReference: Double? = nil
+    /// Optional household owner filter so rolling TTM matches the active view.
+    var owner: String? = nil
     @State private var mode: ChartMode?
     @State private var hovered: Month?
 
@@ -566,7 +582,7 @@ private struct MonthlyFlowCard: View {
     }
 
     private var rollingPoints: [CashFlowData.RollingTTMPoint] {
-        CashFlowData.rollingTTM(in: store, includingCurrentMonth: store.ttmIncludeCurrentMonth)
+        CashFlowData.rollingTTM(in: store, includingCurrentMonth: store.ttmIncludeCurrentMonth, owner: owner)
     }
 
     private var activeMode: ChartMode {
@@ -670,6 +686,18 @@ private struct MonthlyFlowCard: View {
                     .foregroundStyle(by: .value("Series", pt.series))
                     .interpolationMethod(.monotone)
                     .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            }
+            if let ref = cashCompReference, ref > 0.5 {
+                RuleMark(y: .value("After-Tax Cash Comp", ref))
+                    .foregroundStyle(Theme.accent.opacity(0.65))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                    .annotation(position: .top, alignment: .trailing) {
+                        Text("After-tax cash comp \(compact(ref))")
+                            .font(.caption2.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Theme.sheet.opacity(0.92), in: .capsule)
+                    }
             }
             if let hovered, let pt = points.first(where: { $0.month == hovered }) {
                 RuleMark(x: .value("Month", pt.month.firstDay, unit: .month))
@@ -866,7 +894,7 @@ struct CardCoverageCard: View {
 
 // MARK: - Investments by fund
 
-private struct InvestmentsCard: View {
+struct InvestmentsCard: View {
     let data: CashFlowData
     let open: ((String) -> Void)?
 

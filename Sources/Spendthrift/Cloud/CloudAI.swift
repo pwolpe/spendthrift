@@ -102,8 +102,7 @@ enum CloudAI {
                     }
                     await CloudStatus.shared.note(error: nil)
                     return content
-                case 401, 403: lastError = .badKey
-                case 402: lastError = .outOfCredit
+                case 401, 402, 403: lastError = Self.classifyError(status: status, data: data)
                 case 429, 500...599: lastError = .server(status); continue      // worth one more try
                 default: lastError = .server(status)
                 }
@@ -128,6 +127,23 @@ enum CloudAI {
         guard let start = reply.firstIndex(of: "{"), let end = reply.lastIndex(of: "}"), start < end,
               let data = String(reply[start...end]).data(using: .utf8) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// Distinguishes an invalid key from an exhausted credit or key spend limit.
+    /// OpenRouter returns HTTP 403 (not 402) with "Key limit exceeded" when a per-key spend limit is hit.
+    static func classifyError(status: Int, data: Data) -> CloudError {
+        if status == 402 { return .outOfCredit }
+        if status == 403 {
+            let body = ((try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? [String: Any])?["message"] as? String
+                ?? String(data: data, encoding: .utf8) ?? ""
+            let lower = body.lowercased()
+            if ["limit", "credit", "quota", "exceeded", "balance", "insufficient", "afford", "budget"].contains(where: lower.contains) {
+                return .outOfCredit
+            }
+            return .badKey
+        }
+        if status == 401 { return .badKey }
+        return .server(status)
     }
 
     /// A tiny request to prove the key works.

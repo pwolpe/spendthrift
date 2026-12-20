@@ -83,6 +83,7 @@ private struct ReviewRow: View {
     /// The one charge being given its own payee, if any.
     @State private var separating: Transaction.ID?
     @State private var failed = false
+    @State private var investigateFailed = false
     @State private var filed = false
     @FocusState private var typing: Bool
 
@@ -110,7 +111,10 @@ private struct ReviewRow: View {
 
     var body: some View {
         let busy = store.explaining.contains(item.key)
+        let researching = store.investigating.contains(item.key)
+        let finding = store.investigations[item.key]
         let charges = charges
+        let clues = store.clues(forKey: item.key)
         Card(padding: 14) {
           VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
@@ -196,7 +200,22 @@ private struct ReviewRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 2)
             .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.hairline) }
-            // The fast way: say what it was, in your own words. No menu, no new-category sheet.
+
+            // Local database clues (equal-and-opposite transfer/refund pairs, Amazon orders, trips) — instant & offline.
+            if !clues.isEmpty {
+                ChargeCluesStrip(clues: clues, sourceCharges: charges, placeKey: item.key)
+            }
+
+            // Inline AI research finding (when "Investigate" was clicked).
+            if let finding {
+                InvestigationCard(finding: finding, currentName: item.info.name) {
+                    store.applyInvestigation(finding, toKey: item.key)
+                } onDismiss: {
+                    store.investigations[item.key] = nil
+                }
+            }
+
+            // The fast way: say what it was, ask AI to research inline, or search your mail in one click.
             HStack(spacing: 8) {
                 Image(systemName: "text.bubble").foregroundStyle(.secondary)
                 // The prompt is the app's own best guess at this one, when it has one.
@@ -214,6 +233,38 @@ private struct ReviewRow: View {
                         .buttonStyle(.bordered).controlSize(.small)
                         .help("Puts the guess in the box so you can change it or file it")
                 }
+                if CloudAI.isEnabled {
+                    Button {
+                        investigateFailed = false
+                        Task {
+                            if await store.investigate(key: item.key) == nil { investigateFailed = true }
+                        }
+                    } label: {
+                        if researching {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text("Researching…")
+                            }
+                        } else {
+                            Label(finding == nil ? "Investigate" : "Re-check", systemImage: "sparkles")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(researching || busy)
+                    .help("Research this charge inline using web search and clues from your own statements")
+                }
+                if let sample = charges.first {
+                    Button {
+                        MailSearch.open(amount: sample.amount, date: sample.date)
+                    } label: {
+                        Image(systemName: "envelope.badge")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(MailSearch.explanation(amount: sample.amount, date: sample.date))
+                    .accessibilityLabel("Find this in mail")
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -223,8 +274,139 @@ private struct ReviewRow: View {
                                        : "I saved your note. The AI can't be reached, so choose the category from the menu above.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else if investigateFailed {
+                Text("Couldn't reach the AI to research this right now. Try again in a moment, or search your mail.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
           }
+        }
+    }
+}
+
+// MARK: - Shared Detective Clues & Inline AI Finding
+
+/// Displays instant local clues (equal-and-opposite transfers, refunds, Amazon orders, trips)
+/// with 1-click resolution buttons. Reused in Double-Check and TransactionInspector.
+struct ChargeCluesStrip: View {
+    @Environment(BudgetStore.self) private var store
+    let clues: [ChargeDetective.Clue]
+    let sourceCharges: [Transaction]
+    var placeKey: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(clues) { clue in
+                clueRow(clue)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func clueRow(_ clue: ChargeDetective.Clue) -> some View {
+        let style: (symbol: String, color: Color) = switch clue.kind {
+        case .transferPair: ("arrow.left.arrow.right", Theme.accent)
+        case .refundPair: ("arrow.uturn.left.circle.fill", Theme.good)
+        case .amazonOrder: ("shippingbox.fill", Theme.caution)
+        case .sameAmountEcho: ("equal.circle.fill", .secondary)
+        case .tripContext: ("airplane.departure", Theme.caution)
+        }
+        let source = sourceCharges.first(where: { $0.id == clue.sourceChargeID }) ?? sourceCharges.first
+
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: style.symbol)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(style.color)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(clue.title)
+                    .font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(clue.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                if let matched = clue.matchedTransaction, let source {
+                    Button("Show Pair") {
+                        store.showCharges(TransactionFilter(ids: [source.id, matched.id], title: "Matched Pair · \(Money.format(abs(source.amount)))"))
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .fixedSize()
+                }
+                if clue.kind == .transferPair, let matched = clue.matchedTransaction, let source {
+                    Button("Mark Both Transfer") {
+                        store.markAsTransferPair(source, matched)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Mark both sides as Payments & Transfers so neither counts as spending or income")
+                } else if let cat = clue.suggestedCategory, cat != .transfer {
+                    Button("File: \(cat.displayName)") {
+                        if let placeKey, sourceCharges.count <= 1 {
+                            store.setCategory(cat, forPlace: placeKey)
+                        } else if let source {
+                            store.setCategory(cat, for: [source.id], wholePlace: placeKey != nil && sourceCharges.count <= 1)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            }
+        }
+        .padding(.horizontal, 11).padding(.vertical, 8)
+        .background(style.color.opacity(0.08), in: .rect(cornerRadius: 9, style: .continuous))
+    }
+}
+
+/// Shows an inline AI investigation finding (from web search + database clues) with a 1-click Apply button.
+struct InvestigationCard: View {
+    let finding: Investigator.Finding
+    let currentName: String
+    let onApply: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(finding.summary)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    if finding.suggestedCategory != nil || (finding.suggestedName != nil && finding.suggestedName != currentName) {
+                        let applyLabel: String = {
+                            var parts: [String] = []
+                            if let n = finding.suggestedName, n != currentName { parts.append(n) }
+                            if let c = finding.suggestedCategory { parts.append(c.displayName) }
+                            return "Apply: " + parts.joined(separator: " · ")
+                        }()
+                        Button(applyLabel, action: onApply)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                    Button("Dismiss", action: onDismiss)
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Theme.accent.opacity(0.08), in: .rect(cornerRadius: 9, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Theme.accent.opacity(0.2), lineWidth: 1)
         }
     }
 }

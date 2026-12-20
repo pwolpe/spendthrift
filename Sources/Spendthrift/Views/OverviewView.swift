@@ -47,7 +47,7 @@ struct OverviewView: View {
         return currentMonth.map { month in store.cached("flow|\(month.key)\(ownerTag)") { CashFlowData(store: store, month: month, owner: owner) } }
     }
 
-    // MARK: The summary: one answer, then a few cards to step into
+    // MARK: The summary: Spending & Pulse home (Means lives on its own tab)
 
     @ViewBuilder
     private var summary: some View {
@@ -55,80 +55,22 @@ struct OverviewView: View {
         tray
         if store.months.count > 1 { scopePicker }
         if let data = flowData {
-            // The judgment that matters most comes first: did living stay within income?
-            if !DebugHooks.off("hero") {
-                if store.overviewShowsYear, let period = currentPeriod, store.overviewOwner == nil {
-                    // The verdict, said in the model's words when it has written some (it is asked once the page is up).
-                    // Shown at once when nothing has changed since it was last checked; checked properly
-                    // (the figures worked out, the sentences compared) only after the page is up.
-                    let _ = store.readsChecked
-                    let effectiveBasis: BudgetStore.IncomeBasis = (store.overviewIncomeBasis == .payOnly && data.income <= 0.5 && data.fromInvestments > 0.5)
-                        ? .withInvestments : store.overviewIncomeBasis
-                    let readKey = "overview-\(period.id)-\(effectiveBasis.rawValue)-\(store.payOnlyIncludesTaxes ? 1 : 0)-\(period == .last12 && store.ttmIncludeCurrentMonth ? 1 : 0)"
-                    FlowHero(data: data, written: store.glancedRead(readKey)) { store.stepInto(.flow) }
-                        .task(id: "\(readKey)|\(store.revision)") {
-                            try? await Task.sleep(for: .seconds(1))
-                            guard !Task.isCancelled else { return }
-                            let given = store.overviewFacts(data, period: period)
-                            await store.confirmRead(readKey, basis: given.basis, facts: given.facts)
-                        }
-                } else {
-                    FlowHero(data: data) { store.stepInto(.flow) }
-                }
-            }
-            // Why it differs from usual. A month is cheap to explain; the year waits for the first frame.
-            if !store.overviewShowsYear, let m = currentMonth, let why = store.changes(in: m) { ChangeCard(explanation: why) }
-            if store.overviewShowsYear, let period = currentPeriod {
-                AfterFirstFrame { yearChanges(period) }
-            }
             let shownMonth = store.overviewShowsYear ? nil : currentMonth
-            let payOnly = store.overviewIncomeBasis == .payOnly && (data.income > 0.5 || data.fromInvestments <= 0.5)
-            let includeTaxes = store.payOnlyIncludesTaxes
             let owner = store.overviewOwner
-            let figures = store.cached("figures|\(data.title)|\(data.dateRangeLabel)|\(shownMonth?.key ?? "")|\(payOnly ? 1 : 0)|\(includeTaxes ? 1 : 0)|\(owner ?? "-")") {
-                Figures(store: store, data: data, month: shownMonth, payOnly: payOnly, includeTaxes: includeTaxes, owner: owner)
+            let figures = store.cached("overview-figures|\(data.title)|\(data.dateRangeLabel)|\(shownMonth?.key ?? "")|\(owner ?? "-")") {
+                OverviewFigures(store: store, data: data, month: shownMonth, owner: owner)
             }
-            HStack(alignment: .top, spacing: 16) {
-                SummaryCard(title: "Spending", symbol: "creditcard.fill", color: Theme.spent,
-                            figure: Money.format(data.spending, cents: false), note: figures.spendingNote, noteColor: figures.spendingNoteColor,
-                            action: { store.stepInto(.spending) }) {
-                    if figures.categories.isEmpty { Text("No spending in this stretch.").font(.caption).foregroundStyle(.secondary) }
-                    else { MiniRing(slices: figures.categories) }
-                }
-                SummaryCard(title: payOnly ? "Earned Pay" : "Income", symbol: Category.income.symbol, color: Category.income.color,
-                            figure: Money.format(payOnly ? data.income : data.totalIncome, cents: false), note: figures.incomeNote,
-                            action: { store.stepInto(.income) }) {
-                    MiniBars(values: payOnly ? figures.earned : figures.income, labels: figures.labels, lit: figures.lit, color: Category.income.color)
-                }
-                let hasInvesting = data.built > 0.5 || data.fromInvestments > 0.5 || data.soldOrRedeemed > 0.5
-                if hasInvesting {
-                    SummaryCard(title: "Investing", symbol: "arrow.up.forward.circle.fill", color: Theme.goldDeep,
-                                figure: Money.format(data.built, cents: false), note: figures.investingNote,
-                                action: { store.stepInto(.investing) }) {
-                        MiniBars(values: figures.invested, labels: figures.labels, lit: figures.lit, color: Theme.goldDeep)
-                    }
-                } else {
-                    let bills = Boot.shared.drawn ? store.recurring(asOf: store.overviewAsOf).filter(\.isActive) : []
-                    let yearly = bills.reduce(0) { $0 + $1.yearly }
-                    SummaryCard(title: "Bills & Subscriptions", symbol: "repeat.circle.fill", color: Category.subscriptions.color,
-                                figure: Money.format(yearly / 12, cents: false),
-                                note: bills.isEmpty ? "Steady bills show up here" : "\(bills.count) repeating · \(Money.format(yearly, cents: false))/yr",
-                                action: { store.stepInto(.recurring) }) {
-                        if bills.isEmpty {
-                            Text("Nothing repeating yet.").font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            VStack(alignment: .leading, spacing: 5) {
-                                ForEach(bills.prefix(3)) { item in
-                                    HStack(spacing: 6) {
-                                        Text(item.merchant).font(.caption).lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        Text(Money.format(item.amount, cents: false)).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if !DebugHooks.off("hero") {
+                SpendingHeroCard(
+                    data: data,
+                    figures: figures,
+                    period: store.overviewShowsYear ? currentPeriod : nil,
+                    month: shownMonth,
+                    owner: owner,
+                    openSpending: { store.stepInto(.spending) },
+                    openMeans: { store.go(to: .means) },
+                    openCategory: { openCategory($0, in: data, month: shownMonth, owner: owner) }
+                )
             }
             if !store.overviewShowsYear, let m = currentMonth {
                 // A month: what repeats beside what was planned, then anything noticed in it.
@@ -138,7 +80,7 @@ struct OverviewView: View {
                 }
                 if !DebugHooks.off("noticed") { noticed }
             } else {
-                // Below the first screenful: both arrive just after the page is up.
+                // Below the hero: Things I noticed beside Bills & Subscriptions.
                 AfterFirstFrame {
                     HStack(alignment: .top, spacing: 16) {
                         if !DebugHooks.off("noticed") { noticed }
@@ -164,9 +106,24 @@ struct OverviewView: View {
         }
     }
 
-    @ViewBuilder
-    private func yearChanges(_ period: ReportPeriod) -> some View {
-        if let why = store.changes(in: period) { ChangeCard(explanation: why) }
+    private func openCategory(_ category: Category, in data: CashFlowData, month: Month?, owner: String?) {
+        if let month {
+            if category == .unsorted {
+                let ids = Set(store.spending(in: month).filter { $0.category == .unsorted && store.matchesOwner($0.accountID, owner) }.map(\.id))
+                store.showCharges(TransactionFilter(ids: ids, title: "\(category.displayName) · \(month.title)"))
+            } else {
+                store.showCharges(TransactionFilter(category: category, month: month, owner: owner))
+            }
+        } else {
+            var ids: Set<UUID> = []
+            for m in data.months {
+                for t in store.spending(in: m) where t.category == category && store.matchesOwner(t.accountID, owner) {
+                    ids.insert(t.id)
+                }
+            }
+            let ownerSuffix = owner.map { " (\($0))" } ?? ""
+            store.showCharges(TransactionFilter(ids: ids, title: "\(category.displayName) · \(data.title)\(ownerSuffix)"))
+        }
     }
 
     @ViewBuilder
@@ -188,34 +145,40 @@ struct OverviewView: View {
         }
     }
 
-    /// The small figures on the cards: the run of months each sits in, and a line about each.
-    private struct Figures {
-        var labels: [String] = []
-        let income: [Double]
-        let earned: [Double]
-        let invested: [Double]
-        var lit: Int?
-        var categories: [(category: Category, total: Double)] = []
-        var spendingNote: String?
-        var spendingNoteColor: Color = .secondary
-        var incomeNote: String?
-        var investingNote: String?
+    /// Cached spending breakdown & monthly rhythm for the redesigned Overview hero.
+    private struct OverviewFigures {
+        struct MonthSpend: Identifiable {
+            var id: Month { month }
+            let month: Month
+            let label: String
+            let amount: Double
+        }
 
-        @MainActor init(store: BudgetStore, data: CashFlowData, month: Month?, payOnly: Bool, includeTaxes: Bool, owner: String? = nil) {
-            // A month sits in the six months that end with it; a year shows its own months.
+        let categories: [(category: Category, total: Double)]
+        let monthly: [MonthSpend]
+        let litIndex: Int?
+        let priorMonthDelta: (diff: Double, priorName: String)?
+
+        @MainActor init(store: BudgetStore, data: CashFlowData, month: Month?, owner: String?) {
             let window: [Month]
             if let month {
                 let first = store.months.first ?? month
                 window = (0..<6).reversed().map { month.adding(-$0) }.filter { $0 >= first }
-                lit = window.count - 1
+                litIndex = window.count - 1
             } else {
                 window = data.months
+                litIndex = window.isEmpty ? nil : window.count - 1
             }
-            let run = CashFlowData.run(of: window, in: store, owner: owner)
-            income = run.map(\.income)
-            earned = run.map(\.earned)
-            invested = run.map(\.invested)
-            labels = window.map { window.count > 6 ? String($0.shortName.prefix(1)) : $0.shortName }
+
+            monthly = window.map { m in
+                let amt: Double = if let owner {
+                    store.spending(in: m).filter { store.matchesOwner($0.accountID, owner) }.reduce(0) { $0 + $1.amount }
+                } else {
+                    store.totalSpent(in: m)
+                }
+                let label = window.count > 6 ? String(m.shortName.prefix(1)) : m.shortName
+                return MonthSpend(month: m, label: label, amount: max(0, amt))
+            }
 
             if let month {
                 if let owner {
@@ -224,58 +187,420 @@ struct OverviewView: View {
                     categories = totals.filter { $0.value > 0.005 }.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
                     let before = month.adding(-1)
                     if store.months.contains(before) {
-                        let curSpent = store.spending(in: month).filter { store.matchesOwner($0.accountID, owner) }.reduce(0) { $0 + $1.amount }
-                        let prevSpent = store.spending(in: before).filter { store.matchesOwner($0.accountID, owner) }.reduce(0) { $0 + $1.amount }
-                        let diff = curSpent - prevSpent
-                        spendingNote = "\(Money.format(abs(diff), cents: false)) \(diff <= 0 ? "less" : "more") than \(before.name)"
-                        spendingNoteColor = diff <= 0 ? Theme.good : Theme.caution
+                        let cur = store.spending(in: month).filter { store.matchesOwner($0.accountID, owner) }.reduce(0) { $0 + $1.amount }
+                        let prev = store.spending(in: before).filter { store.matchesOwner($0.accountID, owner) }.reduce(0) { $0 + $1.amount }
+                        priorMonthDelta = (cur - prev, before.name)
+                    } else {
+                        priorMonthDelta = nil
                     }
                 } else {
                     categories = store.categoryTotals(in: month)
                     let before = month.adding(-1)
-                    if store.months.contains(before) {
-                        let diff = store.totalSpent(in: month) - store.totalSpent(in: before)
-                        spendingNote = "\(Money.format(abs(diff), cents: false)) \(diff <= 0 ? "less" : "more") than \(before.name)"
-                        spendingNoteColor = diff <= 0 ? Theme.good : Theme.caution
-                    }
+                    priorMonthDelta = store.months.contains(before)
+                        ? (store.totalSpent(in: month) - store.totalSpent(in: before), before.name)
+                        : nil
                 }
             } else {
-                // Net categories across the entire stretch using the month index (never scanning the full library).
                 var totals: [Category: Double] = [:]
                 for m in window {
                     for t in store.spending(in: m) where store.matchesOwner(t.accountID, owner) { totals[t.category, default: 0] += t.amount }
                 }
                 categories = totals.filter { $0.value > 0.005 }.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
-                if !window.isEmpty {
-                    let perMonth = Money.format(data.spending / Double(window.count), cents: false)
-                    if payOnly, data.income > 0.5 {
-                        let gapPerMonth = data.payGap(includingTaxes: includeTaxes) / Double(window.count)
-                        let basisNote = includeTaxes && abs(data.taxes) > 0.5 ? " (with taxes)" : ""
-                        spendingNote = "\(perMonth)/mo · \(Money.format(abs(gapPerMonth), cents: false)) \(gapPerMonth >= 0 ? "under" : "over") pay\(basisNote)"
-                        spendingNoteColor = gapPerMonth >= 0 ? Theme.good : Theme.caution
-                    } else {
-                        spendingNote = "About \(perMonth) a month"
+                priorMonthDelta = nil
+            }
+        }
+    }
+
+    /// Redesigned Overview hero: unified Spending total, Needs/Choices/Trips composition,
+    /// integrated "What changed" drivers, top categories breakdown, monthly rhythm, and a quiet pill linking to Means.
+    private struct SpendingHeroCard: View {
+        @Environment(BudgetStore.self) private var store
+        let data: CashFlowData
+        let figures: OverviewFigures
+        let period: ReportPeriod?
+        let month: Month?
+        let owner: String?
+        let openSpending: () -> Void
+        let openMeans: () -> Void
+        let openCategory: (Category) -> Void
+
+        @State private var hoveredTotal = false
+        @State private var hoveredMeans = false
+        @State private var hoveredMonth: Month?
+
+        private static let needsColor = Color(red: 0.54, green: 0.33, blue: 0.35)
+
+        var body: some View {
+            let total = max(data.spending, 0)
+            let months = Double(max(1, data.monthSpan))
+
+            Card(padding: 22) {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Eyebrow + quiet Means status pill
+                    HStack(alignment: .center, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Text(eyebrowText)
+                                .font(Theme.mono(10, .bold)).tracking(1.2).foregroundStyle(.secondary)
+                            if let owner {
+                                Text("·").foregroundStyle(.tertiary)
+                                Text(owner.uppercased())
+                                    .font(Theme.mono(10, .bold)).tracking(1.0).foregroundStyle(Theme.accent)
+                            }
+                            if let w = data.ttmWindow, let cur = w.inProgress {
+                                Text("·").foregroundStyle(.tertiary)
+                                Button(w.excludedInProgress ? "\(cur.shortName) in progress — include" : "Full months only") {
+                                    withAnimation(.snappy(duration: 0.2)) { store.ttmIncludeCurrentMonth.toggle() }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption)
+                                .foregroundStyle(Theme.accent)
+                                .help(w.excludedInProgress ? "Include the in-progress month (\(cur.title)) in the last 12 months" : "Exclude the in-progress month (\(cur.title)) so only completed months are compared")
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        meansPill
+                    }
+
+                    // Main 2-column body: Spending + What Changed on the left; Top Categories + Monthly Rhythm on the right.
+                    HStack(alignment: .top, spacing: 28) {
+                        VStack(alignment: .leading, spacing: 16) {
+                            // Big Spending Figure
+                            Button(action: openSpending) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                        Text(Money.format(total, cents: false))
+                                            .font(.system(size: 40, weight: .bold, design: .rounded))
+                                            .monospacedDigit()
+                                            .lineLimit(1).minimumScaleFactor(0.65)
+                                        if data.monthSpan > 1 {
+                                            Text("\(Money.format(total / months, cents: false))/mo")
+                                                .font(.title3.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                                .monospacedDigit()
+                                        }
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "chevron.right")
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(hoveredTotal ? Theme.accent : Color.secondary.opacity(0.45))
+                                    }
+                                    if let delta = figures.priorMonthDelta {
+                                        Text("\(Money.format(abs(delta.diff), cents: false)) \(delta.diff <= 0 ? "less" : "more") than \(delta.priorName)")
+                                            .font(.callout.weight(.medium))
+                                            .foregroundStyle(delta.diff <= 0 ? Theme.good : Theme.caution)
+                                    } else if data.uncoveredCards > 0.5 {
+                                        Text("Includes \(Money.format(data.uncoveredCards, cents: false)) paid to cards without statements yet")
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.caution)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { hoveredTotal = $0 }
+                            .help("Open the full Spending breakdown")
+
+                            // Needs / Choices / Trips composition bar
+                            if total > 0.5 {
+                                compositionStrip(total: total)
+                            }
+
+                            // Integrated "What changed" drivers (only for household-wide view so owner filter never contradicts)
+                            if owner == nil {
+                                if let month, let why = store.changes(in: month) {
+                                    Divider()
+                                    inlineChanges(why)
+                                } else if let period {
+                                    AfterFirstFrame {
+                                        if let why = store.changes(in: period) {
+                                            VStack(alignment: .leading, spacing: 12) {
+                                                Divider()
+                                                inlineChanges(why)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        // Right Column: Top Categories + Monthly Rhythm
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("WHERE IT WENT")
+                                    .font(Theme.mono(9.5, .bold)).tracking(1.1).foregroundStyle(.secondary)
+                                Spacer()
+                                if figures.categories.count > 5 {
+                                    Button { openSpending() } label: {
+                                        HStack(spacing: 3) {
+                                            Text("All \(figures.categories.count)")
+                                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Theme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if figures.categories.isEmpty {
+                                Text("No spending in this stretch.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            } else {
+                                let sum = max(figures.categories.reduce(0) { $0 + $1.total }, 1)
+                                VStack(spacing: 8) {
+                                    ForEach(figures.categories.prefix(5), id: \.category) { item in
+                                        topCategoryRow(item.category, total: item.total, share: item.total / sum)
+                                    }
+                                }
+                            }
+
+                            if figures.monthly.count >= 2 {
+                                Divider().padding(.top, 2)
+                                monthlyRhythm
+                            }
+                        }
+                        .frame(width: 390, alignment: .leading)
                     }
                 }
             }
-            if payOnly {
-                if data.income > 0.5, window.count > 1 {
-                    incomeNote = "About \(Money.format(data.income / Double(window.count), cents: false)) a month"
-                } else if let top = (data.incomeLines.filter { $0.moneyIn > 0.5 }).max(by: { $0.moneyIn < $1.moneyIn }) {
-                    incomeNote = data.incomeLines.filter { $0.moneyIn > 0.5 }.count == 1 ? "From \(top.name)" : "Mostly from \(top.name)"
-                } else {
-                    incomeNote = "No earned pay"
-                }
-            } else if let top = (data.incomeLines.filter { $0.moneyIn > 0.5 }).max(by: { $0.moneyIn < $1.moneyIn }) {
-                incomeNote = data.incomeLines.filter { $0.moneyIn > 0.5 }.count == 1 ? "From \(top.name)" : "Mostly from \(top.name)"
-            } else if data.fromInvestments > 0.5 {
-                incomeNote = "Paid out by investments"
-            } else {
-                incomeNote = "Nothing came in"
+        }
+
+        private var eyebrowText: String {
+            let base = "SPENDING · \(data.title.uppercased())"
+            if data.dateRangeLabel.isEmpty { return base }
+            return "\(base) · \(data.dateRangeLabel.uppercased())"
+        }
+
+        @ViewBuilder
+        private var meansPill: some View {
+            let basis = store.effectiveIncomeBasis(for: data)
+            let includeTaxes = store.payOnlyIncludesTaxes
+            let means = basis == .cashComp ? store.meansAnalysis(for: data) : nil
+            let income: Double = switch basis {
+            case .cashComp: means?.afterTaxCashComp ?? 0
+            case .payOnly: data.income
+            case .withInvestments: data.totalIncome
             }
-            let back = data.fromInvestments + data.soldOrRedeemed
-            investingNote = data.built > 0.5 ? (back > 0.5 ? "\(Money.format(back, cents: false)) came back" : "Still yours")
-                : (back > 0.5 ? "\(Money.format(back, cents: false)) came back" : "Nothing put in")
+            let used: Double = switch basis {
+            case .cashComp: data.spending
+            case .payOnly: data.spending + (includeTaxes ? data.taxes : 0)
+            case .withInvestments: data.consumed
+            }
+            let gap = income - used
+            let verdict = FlowHero.verdict(for: data, basis: basis, includeTaxes: includeTaxes, profile: store.compProfile)
+            let color: Color = switch verdict {
+            case .within: Theme.good
+            case .even: Theme.caution
+            case .over: Theme.spent
+            case .unknown: .secondary
+            }
+            let label: String = switch verdict {
+            case .within: basis == .cashComp ? "Under cash comp" : (basis == .payOnly ? "Under pay" : "Within means")
+            case .even: "About even"
+            case .over: basis == .cashComp ? "Over cash comp" : (basis == .payOnly ? "Over pay" : "Over income")
+            case .unknown: "Open Means"
+            }
+            let months = Double(max(1, data.monthSpan))
+
+            Button(action: openMeans) {
+                HStack(spacing: 7) {
+                    Circle().fill(color).frame(width: 7, height: 7)
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(color)
+                    if income > 0.5, verdict != .unknown {
+                        Text("·").foregroundStyle(.tertiary)
+                        Text(data.monthSpan > 1
+                             ? "\(gap >= 0 ? "+" : "−")\(Money.format(abs(gap) / months, cents: false))/mo"
+                             : "\(gap >= 0 ? "+" : "−")\(Money.format(abs(gap), cents: false))")
+                            .font(.caption.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle(.primary)
+                    }
+                    Text("Means")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(hoveredMeans ? Theme.accent : .secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(hoveredMeans ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.tertiary))
+                }
+                .padding(.horizontal, 11).padding(.vertical, 5)
+                .background(color.opacity(hoveredMeans ? 0.14 : 0.08), in: .capsule)
+                .overlay { Capsule().strokeBorder(hoveredMeans ? color.opacity(0.35) : .clear, lineWidth: 1) }
+            }
+            .buttonStyle(.plain)
+            .onHover { hoveredMeans = $0 }
+            .help("Open the Means tab for your ex-tax living cost, retirement lens, and full compensation breakdown")
+        }
+
+        @ViewBuilder
+        private func compositionStrip(total: Double) -> some View {
+            let needs = data.neededSpending
+            let choices = data.optionalNonStorySpending
+            let trips = data.storySpending
+            VStack(alignment: .leading, spacing: 8) {
+                GeometryReader { geo in
+                    let w = max(geo.size.width - 4, 1)
+                    HStack(spacing: 2) {
+                        if needs > 0.5 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Self.needsColor.gradient)
+                                .frame(width: max(4, w * CGFloat(needs / total)))
+                        }
+                        if choices > 0.5 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Theme.spent.gradient)
+                                .frame(width: max(4, w * CGFloat(choices / total)))
+                        }
+                        if trips > 0.5 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Theme.caution.gradient)
+                                .frame(width: max(4, w * CGFloat(trips / total)))
+                        }
+                    }
+                }
+                .frame(height: 10)
+
+                FlowLayout(spacing: 14) {
+                    if needs > 0.5 {
+                        compositionLegend("Needs", amount: needs, share: needs / total, color: Self.needsColor, action: openSpending)
+                    }
+                    if choices > 0.5 {
+                        compositionLegend("Choices", amount: choices, share: choices / total, color: Theme.spent, action: openSpending)
+                    }
+                    if trips > 0.5 {
+                        compositionLegend("Trips & Events", amount: trips, share: trips / total, color: Theme.caution) {
+                            store.go(to: .stories)
+                        }
+                    }
+                }
+            }
+        }
+
+        private func compositionLegend(_ name: String, amount: Double, share: Double, color: Color, action: @escaping () -> Void) -> some View {
+            Button(action: action) {
+                HStack(spacing: 5) {
+                    Circle().fill(color).frame(width: 8, height: 8)
+                    Text(name).font(.caption).foregroundStyle(.secondary)
+                    Text(Money.format(amount, cents: false)).font(.caption.weight(.semibold)).monospacedDigit()
+                    Text(FlowHero.percent(share)).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+
+        @ViewBuilder
+        private func inlineChanges(_ explanation: ChangeEngine.Explanation) -> some View {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.arrow.down.circle.fill")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                    Text("WHAT CHANGED")
+                        .font(Theme.mono(9.5, .bold)).tracking(1.1).foregroundStyle(.secondary)
+                }
+                Text(explanation.headline)
+                    .font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                if !explanation.drivers.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(explanation.drivers.prefix(3).enumerated()), id: \.element.id) { idx, driver in
+                            if idx > 0 { Divider() }
+                            let color = driver.amount > 0 ? Theme.caution : Theme.good
+                            let deltaStr = (driver.amount > 0 ? "+" : "\u{2212}") + Money.format(abs(driver.amount), cents: driver.kind == .priceRise)
+                            Button { store.show(driver) } label: {
+                                HStack(spacing: 9) {
+                                    Image(systemName: driver.kind.symbol)
+                                        .font(.caption).foregroundStyle(color).frame(width: 18)
+                                    Text(driver.sentence)
+                                        .font(.callout).multilineTextAlignment(.leading)
+                                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 6)
+                                    Text(deltaStr)
+                                        .font(.callout.weight(.semibold)).monospacedDigit().foregroundStyle(color)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open the charges behind this")
+                        }
+                    }
+                }
+            }
+        }
+
+        private func topCategoryRow(_ category: Category, total: Double, share: Double) -> some View {
+            Button { openCategory(category) } label: {
+                HStack(spacing: 9) {
+                    CategoryIcon(category: category, size: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(category.displayName).font(.callout.weight(.medium)).lineLimit(1)
+                            Spacer(minLength: 6)
+                            Text(Money.format(total, cents: false)).font(.callout.weight(.semibold)).monospacedDigit()
+                            Text(FlowHero.percent(share))
+                                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                .frame(width: 32, alignment: .trailing)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.06))
+                                Capsule().fill(category.color.gradient)
+                                    .frame(width: max(4, geo.size.width * CGFloat(share)))
+                            }
+                        }
+                        .frame(height: 5)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open \(category.displayName) charges")
+        }
+
+        @ViewBuilder
+        private var monthlyRhythm: some View {
+            let maxAmt = max(figures.monthly.map(\.amount).max() ?? 1, 1)
+            let focused = hoveredMonth.flatMap { m in figures.monthly.first { $0.month == m } }
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("MONTH BY MONTH")
+                        .font(Theme.mono(9.5, .bold)).tracking(1.1).foregroundStyle(.secondary)
+                    Spacer()
+                    if let focused {
+                        Text("\(focused.month.shortName) \(String(focused.month.year)) · \(Money.format(focused.amount, cents: false))")
+                            .font(.caption.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.accent)
+                    } else {
+                        Text("Click a month to inspect")
+                            .font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+                HStack(alignment: .bottom, spacing: 5) {
+                    ForEach(Array(figures.monthly.enumerated()), id: \.element.id) { idx, item in
+                        let lit = hoveredMonth == item.month || (hoveredMonth == nil && figures.litIndex == idx)
+                        Button { store.showSpending(in: item.month) } label: {
+                            VStack(spacing: 3) {
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(lit ? AnyShapeStyle(Theme.accent.gradient) : AnyShapeStyle(Theme.accent.opacity(0.30)))
+                                    .frame(height: max(3, 40 * item.amount / maxAmt))
+                                    .frame(maxHeight: 40, alignment: .bottom)
+                                Text(item.label)
+                                    .font(.system(size: 9, weight: lit ? .semibold : .medium))
+                                    .foregroundStyle(lit ? .primary : .tertiary)
+                                    .lineLimit(1).fixedSize()
+                            }
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in hoveredMonth = hovering ? item.month : (hoveredMonth == item.month ? nil : hoveredMonth) }
+                        .help("\(item.month.title): \(Money.format(item.amount, cents: false))")
+                    }
+                }
+                .frame(height: 56)
+            }
         }
     }
 
@@ -363,57 +688,93 @@ struct OverviewView: View {
             }
         )
         let owners = store.accountOwners
-        return HStack(spacing: 12) {
-            Picker("Show", selection: selectedTab) {
-                Text("Month").tag(0)
-                Text("Last 12 Months").tag(1)
-                Text("Year").tag(2)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            .controlSize(.large)
-            if !owners.isEmpty {
-                OwnerSwitcher(selection: Bindable(store).overviewOwner, owners: owners)
-                    .controlSize(.large)
-            }
+        let showingDueBanner = !store.isImporting && store.statementsDue.contains(where: \.isWaiting)
+            && !has(.cloud) && !has(.downloads)
+
+        let periodPicker = Picker("Show", selection: selectedTab) {
+            Text("Month").tag(0)
+            Text("Last 12 Months").tag(1)
+            Text("Year").tag(2)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+        .controlSize(.large)
+
+        @ViewBuilder
+        var stepper: some View {
             if store.overviewShowsYear, let current = currentPeriod {
                 if case .year(let y) = current, years.count > 1 {
                     StretchStepper(title: String(y),
                                    older: years.last { $0 < y }.map { earlier in { store.overviewPeriod = .year(earlier) } },
                                    newer: years.first { $0 > y }.map { later in { store.overviewPeriod = .year(later) } })
+                        .fixedSize()
                 } else if case .year(let y) = current {
-                    Text(String(y)).font(.headline).foregroundStyle(.secondary)
+                    Text(String(y)).font(.headline).foregroundStyle(.secondary).fixedSize()
                 }
-                Spacer()
+            } else if !store.overviewShowsYear, let m = currentMonth {
+                StretchStepper(title: m.title,
+                               older: store.months.last { $0 < m }.map { earlier in { store.overviewMonth = earlier } },
+                               newer: store.months.first { $0 > m }.map { later in { store.overviewMonth = later } })
+                    .fixedSize()
+            }
+        }
+
+        @ViewBuilder
+        var trailingAction: some View {
+            if store.overviewShowsYear, let current = currentPeriod {
                 if store.overviewDetail == .spending {
                     Button {
                         ReportExporter.savePDF(data: store.report(for: current), store: store)
                     } label: {
                         Label("Save as PDF", systemImage: "square.and.arrow.down")
                     }
+                    .fixedSize()
                     .help("Save the year as a PDF to print or share")
-                } else if Boot.shared.drawn, store.overviewDetail == nil, store.statementsReadyCount > 0 {
+                } else if Boot.shared.drawn, store.overviewDetail == nil, store.statementsReadyCount > 0, !showingDueBanner {
                     Button { store.showsCheckIn = true } label: {
-                        Label("Monthly Check-In", systemImage: "arrow.down.circle")
+                        Label("Check In", systemImage: "arrow.down.circle")
                     }
                     .buttonStyle(.bordered)
+                    .fixedSize()
                     .help("Walk through the statements ready to download")
                 }
-            } else if let m = currentMonth {
-                StretchStepper(title: m.title,
-                               older: store.months.last { $0 < m }.map { earlier in { store.overviewMonth = earlier } },
-                               newer: store.months.first { $0 > m }.map { later in { store.overviewMonth = later } })
-                Spacer()
-                if store.overviewDetail == nil, store.spending(in: m).count >= 5 {
-                    Button { store.playRecap(of: m) } label: {
-                        Label("Play Recap", systemImage: "play.circle")
-                    }
-                    .buttonStyle(.bordered)
-                    .help("Watch the animated recap of \(m.title)")
+            } else if !store.overviewShowsYear, let m = currentMonth, store.overviewDetail == nil, store.spending(in: m).count >= 5 {
+                Button { store.playRecap(of: m) } label: {
+                    Label("Play Recap", systemImage: "play.circle")
                 }
-            } else {
-                Spacer()
+                .buttonStyle(.bordered)
+                .fixedSize()
+                .help("Watch the animated recap of \(m.title)")
+            }
+        }
+
+        // Detail reports are household-wide, so only show the OwnerSwitcher on the Overview home page where every card reflects it.
+        let showOwnerSwitcher = !owners.isEmpty && store.overviewDetail == nil
+
+        // Single row when everything fits without truncation; wraps the owner switcher cleanly onto a second row when narrow (e.g. Ask pane open).
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                periodPicker
+                if showOwnerSwitcher {
+                    OwnerSwitcher(selection: Bindable(store).overviewOwner, owners: owners)
+                        .controlSize(.large)
+                }
+                stepper
+                Spacer(minLength: 8)
+                trailingAction
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    periodPicker
+                    stepper
+                    Spacer(minLength: 8)
+                    trailingAction
+                }
+                if showOwnerSwitcher {
+                    OwnerSwitcher(selection: Bindable(store).overviewOwner, owners: owners)
+                        .controlSize(.large)
+                }
             }
         }
     }
@@ -603,7 +964,7 @@ struct OverviewView: View {
     private var missingBanner: some View {
         let missing = store.missingStatements
         let count = missing.reduce(0) { $0 + $1.months.count }
-        return Button { store.go(to: .accounts) } label: {
+        return Button { store.go(to: .statements) } label: {
             HStack(spacing: 12) {
                 Image(systemName: "calendar.badge.exclamationmark").font(.title3).foregroundStyle(Theme.caution)
                 VStack(alignment: .leading, spacing: 1) {

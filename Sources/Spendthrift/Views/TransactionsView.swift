@@ -353,6 +353,43 @@ struct TransactionInspector: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                let txClues = store.clues(for: t)
+                let txToken = t.id.uuidString
+                let txFinding = store.investigations[txToken]
+                let txResearching = store.investigating.contains(txToken)
+                if !txClues.isEmpty || txFinding != nil || CloudAI.isEnabled {
+                    group("Detective") {
+                        if !txClues.isEmpty {
+                            ChargeCluesStrip(clues: txClues, sourceCharges: [t], placeKey: place.count <= 1 ? t.merchantKey : nil)
+                        }
+                        if let txFinding {
+                            InvestigationCard(finding: txFinding, currentName: t.merchant) {
+                                store.applyInvestigation(txFinding, toCharge: t)
+                            } onDismiss: {
+                                store.investigations[txToken] = nil
+                            }
+                        }
+                        if CloudAI.isEnabled {
+                            Button {
+                                Task { await store.investigate(charge: t) }
+                            } label: {
+                                if txResearching {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.mini)
+                                        Text("Researching web & statements…")
+                                    }
+                                } else {
+                                    Label(txFinding == nil ? "Research This Charge with AI" : "Research Again", systemImage: "sparkles")
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.callout)
+                            .disabled(txResearching)
+                            .help("Uses web search and redacted clues from your statements to figure out what this charge was")
+                        }
+                    }
+                }
+
                 group("Category") {
                     HStack {
                         CategoryPill(category: t.isUnknown ? nil : t.category) { store.setCategory($0, forPlace: t.merchantKey) }
@@ -369,6 +406,17 @@ struct TransactionInspector: View {
                         .buttonStyle(.borderless)
                         .font(.callout)
                         .help("Money moved to a brokerage, a retirement account or another investment. It stops counting as spending.")
+                        if t.countsAsSpending {
+                            Toggle(isOn: Binding(get: { t.isOneOff }, set: { store.setOneOff(t.id, to: $0) })) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("One-off expense").font(.callout)
+                                    Text("Excludes this from Steady Burn on Means (still counted in total spending).")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .padding(.top, 2)
+                        }
                     } else if t.amount > 0, t.lane == .investments {
                         Label("Counted as investing, not spending", systemImage: "arrow.up.forward.circle.fill")
                             .font(.callout.weight(.medium))

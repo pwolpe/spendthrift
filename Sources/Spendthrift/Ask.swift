@@ -257,6 +257,24 @@ struct AskView: View {
     /// Questions proposed from what the app has found lately; until some are written, a few that suit anyone.
     private var examples: [String] {
         let _ = store.readsChecked
+        if store.selection == .means {
+            if store.hasCompProfile {
+                return [
+                    "What if my bonus drops 30%?",
+                    "Compare my annual burn by year",
+                    "What is my steady burn without trips or one-offs?",
+                    "How much of my burn do investments cover?",
+                    "What portfolio do I need to retire?",
+                ]
+            }
+            return [
+                "What is my steady burn without trips or one-offs?",
+                "Compare my annual spending by year",
+                "What portfolio do I need to retire?",
+                "How much of my burn do investments cover?",
+                "Where does most of my money go?",
+            ]
+        }
         if CloudAI.isEnabled, let ideas = store.keptAskIdeas { return ideas }
         guard CloudAI.isEnabled, let latest = store.months.last else {
             return ["How much did I spend on dining last month?", "What are my subscriptions?", "Top payees this year",
